@@ -14,7 +14,7 @@ The normal suite covers framing, invalid input, bounded queues, packet expiry an
 
 ## WireGuard over HTTPS
 
-The [interoperability harness](../adapter/tests/interop/interop_test.go) uses the upstream [wireguard-go](https://git.zx2c4.com/wireguard-go/) device implementation with two in-memory TUN interfaces. Go 1.23.1 or later is needed only for this test. Cargo builds the Rust executable and passes its path to the Go test. The first run may download modules listed in [go.mod](../adapter/tests/interop/go.mod).
+The [interoperability harness](../adapter/tests/interop/interop_test.go) uses the upstream [wireguard-go](https://git.zx2c4.com/wireguard-go/) device implementation with two in-memory TUN interfaces. This test and the [benchmarks](benchmarks.md) require Go 1.23.1 or later. Cargo builds the Rust executable and passes its path to the Go test. The first run may download modules listed in [go.mod](../adapter/tests/interop/go.mod).
 
 ```sh
 cargo test --locked --test interop -- --ignored --nocapture
@@ -51,6 +51,16 @@ WG_HTTP_RTT=200ms cargo test --release --locked --test interop -- --ignored --no
 ```
 
 Real proxy behavior and the client's VPN routing policy still need a two-host test.
+
+## Performance measurements
+
+The [benchmark suite](benchmarks.md) reuses the WireGuard peers and TLS proxy. The interoperability command above also checks percentile calculations, case selection and output directory handling. The timed workloads run separately. For example, compare ping latency at 10 and 50 packets per second with the same simulated 50 ms round trip on both paths.
+
+```sh
+cargo bench --locked --bench wireguard -- rtt50_10hz rtt50_50hz
+```
+
+The benchmark cases specify their own delay and duration. `WG_HTTP_RTT` and `WG_HTTP_SOAK` apply only to the interoperability test.
 
 ## Two-host check
 

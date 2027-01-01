@@ -24,22 +24,37 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-const tunnelMTU = 1420
+const (
+	tunnelMTU   = 1420
+	fullPayload = tunnelMTU - 20 - 8 // IPv4 and UDP or ICMP headers
+)
 
-func TestWireGuardOverHTTPS(t *testing.T) {
+func newPeerPair(t *testing.T) (*peer, *peer) {
+	t.Helper()
 	token := make([]byte, 32)
 	_, err := rand.Read(token)
 	check(t, err)
 	t.Setenv("WG_HTTP_TOKEN", fmt.Sprintf("%x", token))
 
-	mac := newPeer(t, "10.44.0.2")
-	linux := newPeer(t, "10.44.0.1")
-	linux.configure(t, mac, "")
+	client := newPeer(t, "10.44.0.2")
+	server := newPeer(t, "10.44.0.1")
+	server.configure(t, client, "")
+	return client, server
+}
+
+func TestWireGuardOverHTTPS(t *testing.T) {
+	mac, linux := newPeerPair(t)
 	address := startAdapter(t, "listening for HTTP",
 		"server", "--http-listen", "127.0.0.1:0", "--mtu", "1500",
 		"--udp-target", "127.0.0.1:"+linux.field(t, "listen_port"))
 
-	proxy := newProxy(t, address)
+	var rtt time.Duration
+	if value := os.Getenv("WG_HTTP_RTT"); value != "" {
+		var err error
+		rtt, err = time.ParseDuration(value)
+		check(t, err)
+	}
+	proxy := newProxy(t, address, rtt)
 	args := []string{"client", "--udp-listen", "127.0.0.1:0",
 		"--server", proxy.url, "--ca-cert", proxy.ca,
 		"--resolve", "127.0.0.1", "--poll-seconds", "1", "--mtu", "1500"}
@@ -137,7 +152,7 @@ func (p *peer) field(t *testing.T, name string) string {
 
 func datagram(t *testing.T, from, to *peer) {
 	t.Helper()
-	packet := make([]byte, tunnelMTU-20-8) // IPv4 and UDP headers
+	packet := make([]byte, fullPayload)
 	_, err := rand.Read(packet)
 	check(t, err)
 	check(t, to.udp.SetReadDeadline(time.Now().Add(8*time.Second)))

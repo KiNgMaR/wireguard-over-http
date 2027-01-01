@@ -29,14 +29,9 @@ type testProxy struct {
 	idle    chan struct{}
 }
 
-func newProxy(t *testing.T, address string) *testProxy {
+func newProxy(t *testing.T, address string, rtt time.Duration) *testProxy {
 	t.Helper()
-	var delay time.Duration
-	if value := os.Getenv("WG_HTTP_RTT"); value != "" {
-		rtt, err := time.ParseDuration(value)
-		check(t, err)
-		delay = rtt / 2
-	}
+	delay := rtt / 2
 	target, err := url.Parse("http://" + address)
 	check(t, err)
 	proxy := httputil.NewSingleHostReverseProxy(target)

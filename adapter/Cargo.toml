@@ -5,6 +5,10 @@ edition = "2024"
 publish = false
 description = "Carry WireGuard datagrams over two independent HTTP request loops"
 
+[[bench]]
+name = "wireguard"
+harness = false
+
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

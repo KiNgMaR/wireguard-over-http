@@ -38,7 +38,13 @@ The binary is `target/release/wg-http`. For an end-to-end test with two real Wir
 cargo test --locked --test interop -- --ignored --nocapture
 ```
 
-See [Testing](docs/testing.md) for a longer run that exercises rekeying.
+To compare direct WireGuard with the HTTPS adapter using ICMP ping and UDP echo, run
+
+```sh
+cargo bench --locked --bench wireguard
+```
+
+See [Benchmarks and results](docs/benchmarks.md) for p50, p90 and p99 latency, simulated network delay and TCP throughput under load. [Testing](docs/testing.md) covers longer runs that exercise rekeying.
 
 ## Connect a pair
 
