@@ -1,0 +1,104 @@
+# How the adapter works
+
+The HTTP origin represents one WireGuard peer. It holds a single connected UDP socket for its entire lifetime. Closing a TCP connection, finishing a poll or changing the Mac's external IP does not change the UDP source port seen by the Linux WireGuard server.
+
+## Two independent requests
+
+```mermaid
+sequenceDiagram
+    participant M as Mac WireGuard
+    participant C as Mac adapter
+    participant P as HTTPS proxy
+    participant S as Linux adapter
+    participant L as Linux WireGuard
+
+    C->>P: POST /v1/receive, wait up to 20 s
+    P->>S: Hold request for a reply
+    Note over C,S: The receive connection stays open during upload
+    M->>C: UDP handshake initiation
+    C->>P: POST /v1/send with a binary batch
+    P->>S: Forward upload
+    S->>L: UDP from a stable port
+    S-->>P: 204 No Content
+    P-->>C: 204 No Content
+    L->>S: UDP handshake response
+    S-->>P: 200 with a binary batch
+    P-->>C: Complete the receive request
+    C->>M: UDP from the local adapter port
+    C->>P: POST /v1/receive again
+    P->>S: Hold the next request
+    S-->>P: 204 if the wait expires
+    P-->>C: Poll again
+```
+
+The client has separate HTTP/1.1 connection pools for sends and receives, each with a single request in flight. It reuses TCP connections as long as possible. `TCP_NODELAY` is enabled on outgoing client sockets and on incoming origin sockets. Intermediaries control their own connections.
+
+- **Upload** begins when a datagram arrives. The client includes other packets already waiting, without a batching delay. Nothing is sent on an idle upload connection.
+- **Download** starts at client startup. The origin waits for the first queued datagram and returns a finite response immediately, or finishes empty after `--poll-seconds` (1–60, default 20). The client polls again after either outcome.
+- **Reconnect** runs separately in each direction. Connection establishment has a five-second timeout. Each upload allows ten seconds in total, and each poll allows its requested wait plus ten seconds. Failures back off from 250 ms to five seconds. A successful transfer resets the delay.
+
+Finite requests allow a proxy to buffer a complete HTTP message. The design needs no streaming request bodies, connection upgrades or inbound connections to the Mac. Each active direction still pays roughly one HTTP round trip per batch, and TCP retransmissions can delay later packets on that connection.
+
+## Routing the HTTPS connection
+
+Start with split tunneling. Give the Mac peer only the remote subnets it needs in `AllowedIPs`. The client connects directly and ignores proxy environment variables. A network that requires an explicit forward proxy or rejects the destination or long polls may still prevent a connection.
+
+For a full tunnel, the public relay must remain reachable through the physical network. Otherwise WireGuard sends the adapter's own HTTPS traffic back into the adapter. The peer endpoint visible to WireGuard is loopback, so any automatic route exemption for that endpoint alone is insufficient.
+
+- Check the physical interface before turning on the tunnel, for example with `route -n get default` on macOS. `--interface en0` binds the adapter's outbound TCP sockets to that interface. Replace `en0` with the actual uplink. Check both IP families and verify the route under the active VPN policy. See [Reqwest's interface option](https://docs.rs/reqwest/latest/reqwest/struct.ClientBuilder.html#method.interface).
+- If DNS needs the tunnel or the network blocks DNS, use `--resolve 192.0.2.10` with `--server https://relay.example.com`. Replace the documentation IP with the current address. The client retains the hostname for SNI, HTTP Host and certificate verification. Update the override if the address changes.
+- The adapter leaves OS routes, DNS settings and system VPN rules alone. A route exception for the relay address may be necessary. Confirm the connection survives a new TCP handshake after WireGuard starts.
+
+## UDP endpoints and MTU
+
+The Mac adapter normally learns the return address from the latest nonempty, size-valid datagram sent from loopback. Traffic from another local process can change it. Before the first such datagram, replies are discarded. A Mac-initiated handshake or [WireGuard persistent keepalive](https://www.wireguard.com/quickstart/#nat-and-firewall-traversal-persistence) establishes the return path.
+
+For fixed endpoints or server-initiated traffic after a cold start, use distinct ports on each host. One example is
+
+| Host | WireGuard configuration | Adapter arguments |
+| --- | --- | --- |
+| Mac | Interface `ListenPort = 51822`, peer `Endpoint = 127.0.0.1:51821` | `--udp-listen 127.0.0.1:51821 --udp-peer 127.0.0.1:51822` |
+| Linux | Interface `ListenPort = 51820`, peer `Endpoint = 127.0.0.1:51823` | `--udp-target 127.0.0.1:51820 --udp-bind 127.0.0.1:51823` |
+
+Both fixed UDP sockets accept datagrams only from the specified peer. A non-loopback Mac listener requires `--udp-peer`. Without `--udp-bind`, Linux allocates a source port at startup. Use numeric socket addresses, including brackets around IPv6 addresses such as `[::1]:51820`.
+
+Use the same `--max-datagram` (or `--mtu`) on both adapters. It caps UDP payload bytes, excluding UDP and IP headers. The default 2048 accommodates a 1420-byte tunnel interface MTU. For a conservative custom limit allow 32 bytes of WireGuard transport overhead plus up to 15 bytes of padding above the inner MTU. For example, 1500 is ample for 1420. The [WireGuard protocol](https://www.wireguard.com/protocol/#subsequent-messages-exchange-of-data-packets) defines the encapsulation. The adapter never adjusts interface MTUs or fragments packets. Its configurable range is 1–65507, subject to OS UDP limits.
+
+## HTTP protocol v1
+
+The client appends each path to `--server`. For a base URL ending in `/wg`, route `/wg/v1/...` to `/v1/...` at the origin. Both endpoints require `Authorization: Bearer <token>`. Use a random value of 32–256 characters, such as 32 random bytes encoded in hex. The file set by `--token-file` takes precedence over `WG_HTTP_TOKEN`. Restart both processes to rotate it.
+
+| Method and path | Request | Success |
+| --- | --- | --- |
+| `POST /v1/send` | Binary batch | `204` after the UDP sends succeed locally |
+| `POST /v1/receive` | Empty body, `X-Poll-Seconds: N` | `200` with a binary batch, or `204` on timeout |
+
+Binary bodies use `Content-Type: application/octet-stream`. A batch has 1–32 records and occupies at most 65,536 bytes including prefixes. Each record contains a two-byte unsigned length in network byte order followed by exactly that many UDP payload bytes. Zero-length records are invalid. The receiver validates the whole batch before forwarding any packet.
+
+```text
+00 03  01 02 03   00 01  ff
+^^^^^  ^^^^^^^^   ^^^^^  ^^
+  3    packet 1     1    packet 2
+```
+
+Each UDP reader keeps a FIFO of at most 128 datagrams. Overflow drops the oldest entry. Packets that have spent three seconds or more waiting are discarded when a batch is assembled. This bounds queueing during outages. An in-flight HTTP message can take longer. If a response is lost, the client cannot determine whether a POST was delivered. It discards that batch and continues with fresh traffic. WireGuard and the protocols inside it handle loss.
+
+## Proxy and trust boundary
+
+Use HTTPS on the public side and keep the origin listener private. Protect every network hop between the TLS terminator and the adapter. The proxy sees the bearer token, WireGuard packets and traffic metadata. Anyone with the token can send packets to the configured UDP target or consume its replies. Avoid logging authorization headers. WireGuard peer authentication remains necessary.
+
+The client verifies the HTTPS certificate using platform trust or only the PEM roots in `--ca-cert`. It never follows redirects. Preserve both POST paths, binary content, authorization and poll headers. Route both paths to the same process, disable caching and automatic POST replay, and keep the poll duration below the shortest proxy timeout. See [Cloudflare's connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/) for the separate timeout layers. Actual Cloudflare configuration and validation are outside this repository.
+
+## Troubleshooting
+
+Use `-v` on both processes to see batch sizes and dropped packets. Stop either process with Ctrl-C or SIGTERM.
+
+| Symptom | Check |
+| --- | --- |
+| HTTP 401 | Both sides need the same token and the proxy must forward the authorization header. |
+| HTTP 404, redirect or HTML | Check path rewriting and that the URL reaches the adapter directly. |
+| HTTP 409 | A newer authenticated poll displaced an older one. Repeated conflicts suggest two clients sharing one origin. |
+| HTTP 400, 413 or 415 | Check framing, header values, matching datagram limits and proxy body limits. |
+| HTTP 502 or UDP errors | Check the WireGuard listen port, address family and origin connectivity. |
+| Handshake works but larger transfers stall | Check WireGuard interface MTUs and the outer datagram cap on both ends. |
+| Traffic stops after enabling the VPN | Verify the physical route to the HTTPS hostname and that DNS still works outside the tunnel. |
