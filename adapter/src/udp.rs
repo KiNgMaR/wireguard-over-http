@@ -4,13 +4,14 @@ use anyhow::{Context, Result, ensure};
 use tokio::{net::UdpSocket, time::sleep};
 use tracing::{debug, info, warn};
 
-use crate::protocol::Outbox;
+use crate::{monitoring::Monitor, protocol::Outbox};
 
 /// A single socket in both directions keeps the endpoint seen by WireGuard stable.
 pub struct Udp {
     socket: UdpSocket,
     peer: Peer,
     pub outbox: Outbox,
+    pub monitor: Monitor,
     pub limit: usize,
 }
 
@@ -20,7 +21,12 @@ enum Peer {
 }
 
 impl Udp {
-    pub async fn bind(bind: SocketAddr, peer: Option<SocketAddr>, limit: u16) -> Result<Self> {
+    pub async fn bind(
+        bind: SocketAddr,
+        peer: Option<SocketAddr>,
+        limit: u16,
+        monitor: Monitor,
+    ) -> Result<Self> {
         let socket = UdpSocket::bind(bind)
             .await
             .with_context(|| format!("binding UDP {bind}"))?;
@@ -55,7 +61,8 @@ impl Udp {
         Ok(Self {
             socket,
             peer,
-            outbox: Outbox::default(),
+            outbox: Outbox::new(monitor.clone()),
+            monitor,
             limit: usize::from(limit),
         })
     }
@@ -68,6 +75,7 @@ impl Udp {
             let (n, source) = match self.socket.recv_from(&mut buf).await {
                 Ok(packet) => packet,
                 Err(error) => {
+                    self.monitor.update(|c| c.udp_errors += 1);
                     // A connected UDP socket can report e.g. an ICMP port unreachable
                     // while the WireGuard process is restarting.
                     warn!(%error, "UDP receive failed");
@@ -76,11 +84,13 @@ impl Udp {
                 }
             };
             if n == 0 || n > self.limit {
+                self.monitor.update(|c| c.invalid += 1);
                 debug!(bytes = n, "dropping empty or oversized datagram");
                 continue;
             }
             if let Peer::Loopback(peer) = &self.peer {
                 if !source.ip().is_loopback() {
+                    self.monitor.update(|c| c.invalid += 1);
                     continue;
                 }
                 let mut peer = peer.lock().unwrap();
@@ -98,6 +108,7 @@ impl Udp {
             Peer::Connected => None,
             Peer::Loopback(peer) => {
                 let Some(addr) = *peer.lock().unwrap() else {
+                    self.monitor.update(|c| c.no_peer += packets.len() as u64);
                     debug!("dropping batch until the local endpoint is known");
                     return Ok(());
                 };
@@ -105,10 +116,12 @@ impl Udp {
             }
         };
         for packet in packets {
-            match destination {
-                Some(addr) => self.socket.send_to(packet, addr).await?,
-                None => self.socket.send(packet).await?,
-            };
+            let bytes = match destination {
+                Some(addr) => self.socket.send_to(packet, addr).await,
+                None => self.socket.send(packet).await,
+            }
+            .inspect_err(|_| self.monitor.update(|c| c.udp_errors += 1))?;
+            self.monitor.update(|c| c.udp_out.add(1, bytes));
         }
         debug!(packets = packets.len(), "forwarded UDP batch");
         Ok(())

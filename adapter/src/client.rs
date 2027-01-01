@@ -8,20 +8,25 @@ use reqwest::{
 use tokio::time::{Instant, sleep};
 use tracing::{debug, info, warn};
 
-use crate::{cli, protocol, udp::Udp};
+use crate::{cli, monitoring::Monitor, protocol, udp::Udp};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub async fn run(options: cli::Client, auth: HeaderValue, limit: u16) -> Result<()> {
+pub async fn run(
+    options: cli::Client,
+    auth: HeaderValue,
+    limit: u16,
+    monitor: Monitor,
+) -> Result<()> {
     // Separate HTTP/1.1 pools let an upload proceed while the receive request is open.
     let upload = Link::new(&options, auth.clone(), protocol::SEND)?;
     let download = Link::new(&options, auth, protocol::RECEIVE)?;
-    let udp = Udp::bind(options.udp_listen, options.udp_peer, limit).await?;
+    let udp = Udp::bind(options.udp_listen, options.udp_peer, limit, monitor).await?;
     info!(origin = %options.server.origin().ascii_serialization(), "starting HTTP client");
     tokio::select! {
         _ = udp.read_loop() => unreachable!(),
-        _ = run_loop("upload", || upload.send(&udp)) => unreachable!(),
-        _ = run_loop("download", || download.receive(&udp, options.poll_seconds)) => unreachable!(),
+        _ = run_loop("upload", &udp.monitor, || upload.send(&udp)) => unreachable!(),
+        _ = run_loop("download", &udp.monitor, || download.receive(&udp, options.poll_seconds)) => unreachable!(),
     }
 }
 
@@ -29,6 +34,11 @@ struct Link {
     client: Client,
     url: Url,
     auth: HeaderValue,
+}
+
+enum Transfer {
+    Batch,
+    EmptyPoll,
 }
 
 impl Link {
@@ -78,7 +88,7 @@ impl Link {
             .header(header::CACHE_CONTROL, "no-store")
     }
 
-    async fn send(&self, udp: &Udp) -> Result<()> {
+    async fn send(&self, udp: &Udp) -> Result<Transfer> {
         let batch = udp.outbox.next_batch().await;
         debug!(bytes = batch.len(), "uploading batch");
         let response = self
@@ -93,10 +103,10 @@ impl Link {
             "unexpected HTTP {}",
             response.status()
         );
-        Ok(())
+        Ok(Transfer::Batch)
     }
 
-    async fn receive(&self, udp: &Udp, seconds: u64) -> Result<()> {
+    async fn receive(&self, udp: &Udp, seconds: u64) -> Result<Transfer> {
         let started = Instant::now();
         let wait = Duration::from_secs(seconds);
         let mut response = self
@@ -111,7 +121,7 @@ impl Link {
                 started.elapsed() >= wait / 2,
                 "empty poll returned too early"
             );
-            return Ok(());
+            return Ok(Transfer::EmptyPoll);
         }
         ensure!(
             response.status() == StatusCode::OK,
@@ -132,22 +142,31 @@ impl Link {
         }
         let packets = protocol::decode(&body, udp.limit)?;
         udp.forward(&packets).await?;
-        Ok(())
+        Ok(Transfer::Batch)
     }
 }
 
-async fn run_loop(direction: &str, transfer: impl AsyncFn() -> Result<()>) {
+async fn run_loop(
+    direction: &str,
+    monitor: &Monitor,
+    transfer: impl AsyncFn() -> Result<Transfer>,
+) {
     const INITIAL: Duration = Duration::from_millis(250);
     let mut backoff = INITIAL;
     loop {
         match transfer().await {
-            Ok(()) => {
+            Ok(result) => {
+                monitor.update(|c| {
+                    c.transfers_ok += 1;
+                    c.empty_polls += u64::from(matches!(result, Transfer::EmptyPoll));
+                });
                 if backoff != INITIAL {
                     info!(direction, "transfer recovered");
                 }
                 backoff = INITIAL;
             }
             Err(error) => {
+                monitor.update(|c| c.transfer_errors += 1);
                 // A failed POST may already have reached the origin. Do not replay it.
                 warn!(direction, error = %format_args!("{error:#}"), ?backoff, "transfer failed");
                 sleep(backoff).await;

@@ -13,9 +13,9 @@ use std::{
 use axum::{Router, body::Bytes, routing::post};
 use reqwest::{Client, StatusCode};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, BufReader, Lines},
     net::{TcpListener, UdpSocket},
-    process::{Child, Command},
+    process::{Child, ChildStdout, Command},
     sync::mpsc,
     time::timeout,
 };
@@ -34,6 +34,7 @@ fn loopback_http() -> Client {
 
 struct Adapter {
     _child: Child,
+    output: Lines<BufReader<ChildStdout>>,
     udp: SocketAddr,
     http: Option<SocketAddr>,
 }
@@ -44,6 +45,7 @@ impl Adapter {
             .arg(mode)
             .args(args)
             .env("WG_HTTP_TOKEN", TOKEN)
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -76,6 +78,7 @@ impl Adapter {
             }
         });
         Self {
+            output: BufReader::new(child.stdout.take().unwrap()).lines(),
             _child: child,
             udp,
             http,
@@ -98,6 +101,30 @@ impl Adapter {
     fn url(&self) -> String {
         format!("http://{}", self.http.unwrap())
     }
+
+    async fn expect_stats(&mut self, expected: &[&str]) {
+        let mut last = String::new();
+        let result = timeout(WAIT, async {
+            while let Some(line) = self.output.next_line().await.unwrap() {
+                assert!(line.starts_with("monitor "));
+                assert!(!line.contains('\x1b') && !line.contains(TOKEN));
+                assert!(!line.contains("test-payload"));
+                if expected
+                    .iter()
+                    .all(|field| line.split_whitespace().any(|s| s == *field))
+                {
+                    return true;
+                }
+                last = line;
+            }
+            false
+        })
+        .await;
+        assert!(
+            matches!(result, Ok(true)),
+            "expected {expected:?}, last snapshot {last}"
+        );
+    }
 }
 
 async fn expect(socket: &UdpSocket, source: SocketAddr, expected: &[u8]) {
@@ -108,6 +135,91 @@ async fn expect(socket: &UdpSocket, source: SocketAddr, expected: &[u8]) {
         .unwrap();
     assert_eq!(from, source);
     assert_eq!(&buffer[..n], expected);
+}
+
+#[tokio::test]
+async fn monitoring_reports_each_direction_and_distinguishes_drops_from_errors() {
+    let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut origin = Adapter::start(
+        "server",
+        &[
+            "--monitoring",
+            "--http-listen",
+            "127.0.0.1:0",
+            "--udp-target",
+            &remote.local_addr().unwrap().to_string(),
+        ],
+    )
+    .await;
+    let http = loopback_http();
+    let response = http
+        .post(format!("{}/v1/receive", origin.url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = http
+        .post(format!("{}/v1/receive", origin.url()))
+        .bearer_auth(TOKEN)
+        .header("x-poll-seconds", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let mut client = Adapter::start(
+        "client",
+        &[
+            "--monitoring",
+            "--server",
+            &origin.url(),
+            "--udp-listen",
+            "127.0.0.1:0",
+            "--mtu",
+            "1500",
+        ],
+    )
+    .await;
+
+    // Let a reply arrive before a local WireGuard peer has been learned.
+    remote.send_to(b"early", origin.udp).await.unwrap();
+    client
+        .expect_stats(&["no_peer=1", "udp_out_packets=0"])
+        .await;
+    local.send_to(&[0; 1501], client.udp).await.unwrap();
+    local.send_to(b"test-payload", client.udp).await.unwrap();
+    expect(&remote, origin.udp, b"test-payload").await;
+    remote.send_to(b"reply", origin.udp).await.unwrap();
+    expect(&local, client.udp, b"reply").await;
+
+    client
+        .expect_stats(&[
+            "role=client",
+            "outbox=upload",
+            "udp_in_packets=1",
+            "batched_bytes=12",
+            "udp_out_bytes=5",
+            "invalid=1",
+            "no_peer=1",
+            "transfers_ok=3",
+            "failed=0",
+        ])
+        .await;
+    origin
+        .expect_stats(&[
+            "role=server",
+            "outbox=download",
+            "udp_in_packets=2",
+            "batched_bytes=10",
+            "udp_out_bytes=12",
+            "invalid=0",
+            "batches=2",
+            "queue_bytes=0",
+            "transfers_ok=4",
+            "empty_polls=1",
+            "failed=1",
+        ])
+        .await;
 }
 
 #[tokio::test]
@@ -271,9 +383,10 @@ async fn client_recovers_without_replaying_uploads_or_forwarding_bad_responses()
     tokio::spawn(async move { axum::serve(remote, app).await.unwrap() });
 
     let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let client = Adapter::start(
+    let mut client = Adapter::start(
         "client",
         &[
+            "--monitoring",
             "--server",
             &url,
             "--udp-listen",
@@ -289,4 +402,7 @@ async fn client_recovers_without_replaying_uploads_or_forwarding_bad_responses()
         assert_eq!(body.as_ref(), &[0, 1, byte]);
     }
     expect(&local, client.udp, &[3]).await;
+    client
+        .expect_stats(&["batched_packets=2", "failed=4", "transfers_ok=1"])
+        .await;
 }

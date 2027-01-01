@@ -114,6 +114,26 @@ Use HTTPS on the public side and keep the origin listener private. A proxy that 
 
 The client verifies the HTTPS certificate using platform trust or only the PEM roots in `--ca-cert`. It never follows redirects. Preserve both POST paths, binary content, authorization and poll headers. Route both paths to the same process, disable caching and automatic POST replay, and keep the poll duration below the shortest proxy timeout. See [Cloudflare's connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/) for the separate timeout layers. Actual Cloudflare configuration and validation are outside this repository.
 
+## Monitoring counters
+
+Use `--monitoring` on either adapter or both. Each process reports its own counters once a second on stdout. In a terminal it refreshes in place. Redirected output and `TERM=dumb` use one line of space-separated `key=value` fields per snapshot, prefixed with `monitor`. Monitoring opens no extra ports and prints no tokens or packet contents. Ordinary logs and optional `-v` diagnostics go to stderr.
+
+The client outbox carries **uploads** and the server outbox carries **downloads**. Each traffic row shows decimal Mbit/s and packets/s over the latest interval, plus cumulative packets and bytes since startup. Bytes count UDP payloads including WireGuard framing. They exclude the two-byte HTTP record prefixes and all transport headers.
+
+| Display and snapshot fields | Meaning |
+| --- | --- |
+| UDP in (`udp_in_*`) | Valid datagrams accepted from the local UDP socket, including any later dropped from the queue. |
+| Batched (`batched_*`) | Datagrams taken from the outbox for an HTTP upload or poll response. This counts work before delivery is known. |
+| UDP out (`udp_out_*`) | Successful local UDP sends from HTTP batches received in the opposite direction. |
+| Outbox (`queue`, `queue_bytes`, `peak`, `oldest_ms`) | Current depth/capacity in packets, queued UDP payload bytes, highest packet count since startup, and age of the oldest queued packet in milliseconds. Age is zero for an empty queue. |
+| Batches (`batches`, `avg_packets`, `limit`) | Total nonempty batches formed, mean packets per batch in the latest interval (zero when idle), and packet limit. The byte limit can fill a batch sooner. |
+| Full (`drops_full`, `new_full`, `full_pct`) | Total oldest-packet evictions, evictions in the latest interval, and the percentage of accepted arrivals that triggered an eviction in that interval. |
+| Other drops (`expired`, `invalid`, `no_peer`) | Cumulative packets discarded at dequeue after three seconds, rejected on UDP input, or discarded before the client learned its local WireGuard endpoint, respectively. |
+| Transfers (`transfers_ok`, `empty_polls`, `failed`) | Completed operations in both directions. Successful operations include idle polls. Failures include client connection and validation errors or non-2xx responses produced by the server's two adapter routes, including authentication failures. |
+| UDP errors (`udp_errors`) | Failed UDP send or receive operations. A send error can also fail the transfer. |
+
+During a download, compare the server's **Batched** row with the client's **UDP out** row over several intervals. A growing queue and repeated full batches indicate that arrivals outpace polling. The full percentage measures local queue pressure only. It cannot measure end-to-end loss or confirm that WireGuard accepted the packets.
+
 ## Troubleshooting
 
 Use `-v` on both processes to see batch sizes and dropped packets. Stop either process with Ctrl-C or SIGTERM.
@@ -125,5 +145,6 @@ Use `-v` on both processes to see batch sizes and dropped packets. Stop either p
 | HTTP 409 | A newer authenticated poll displaced an older one. Repeated conflicts suggest two clients sharing one origin. |
 | HTTP 400, 413 or 415 | Check framing, header values, matching datagram limits and proxy body limits. |
 | HTTP 502 or UDP errors | Check the WireGuard listen port, address family and origin connectivity. |
+| `outbox full` | Check `--monitoring` on the reporting side. Each new full drop evicts one old packet. If drops persist, reduce the offered load and check transfer errors and queue age. |
 | Handshake works but larger transfers stall | Check WireGuard interface MTUs and the outer datagram cap on both ends. |
 | Traffic stops after enabling the VPN | Verify the physical route to the HTTPS hostname and that DNS still works outside the tunnel. |

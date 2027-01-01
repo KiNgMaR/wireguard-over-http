@@ -84,6 +84,20 @@ See [Benchmarks and results](docs/benchmarks.md) for p50, p90 and p99 latency, s
 
    On the server, keep the existing WireGuard keys and allowed addresses. WireGuard learns the server adapter's UDP source address from authenticated traffic. Send traffic to an address inside the tunnel and check the latest handshake on each peer.
 
+## Live monitoring
+
+Add `--monitoring` to either command to refresh a local dashboard once a second. For example, to watch downloads during a speed test, run the server with
+
+```sh
+target/release/wg-http server --token-file wg-http.token --monitoring
+```
+
+The **server outbox** holds downloads and the **client outbox** holds uploads. Compare **UDP in** with **Batched** to see how quickly the adapter drains that queue into HTTP messages. **UDP out** shows the opposite direction, from HTTP to the local WireGuard peer.
+
+If you see `full 32 (+3, 1.50%)`, the adapter has evicted 32 packets since startup. Three incoming packets triggered evictions in the latest interval, or 1.5% of accepted arrivals. A high peak with no new drops can reflect an earlier burst.
+
+Redirect stdout to save one plain-text snapshot per second. Logs stay on stderr. During a speed test, leave `-v` off to keep individual drop messages from scrolling past the dashboard. See [Monitoring counters](docs/architecture.md#monitoring-counters) for units, queue age and transfer errors.
+
 ## Operating limits
 
 - Run **one client per server process and token**. Use separate ports, tokens and origin routes for additional pairs.

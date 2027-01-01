@@ -27,6 +27,10 @@ pub struct Cli {
     /// Log batch sizes and dropped packets.
     #[arg(short, long, global = true)]
     pub verbose: bool,
+
+    /// Show live traffic, outbox, drop and transfer statistics on stdout every second.
+    #[arg(long, global = true)]
+    pub monitoring: bool,
 }
 
 #[derive(Subcommand)]
@@ -182,5 +186,25 @@ mod tests {
         let server = Cli::try_parse_from(["wg-http", "--max-datagram", "1500", "server"]).unwrap();
         assert_eq!(client.max_datagram, 1500);
         assert_eq!(server.max_datagram, 1500);
+    }
+
+    #[test]
+    fn monitoring_is_opt_in_and_global() {
+        assert!(
+            !Cli::try_parse_from(["wg-http", "server"])
+                .unwrap()
+                .monitoring
+        );
+        let server = Cli::try_parse_from(["wg-http", "--monitoring", "server"]).unwrap();
+        let client = Cli::try_parse_from([
+            "wg-http",
+            "client",
+            "--server",
+            "https://relay.test",
+            "--monitoring",
+            "-v",
+        ])
+        .unwrap();
+        assert!(server.monitoring && client.monitoring && client.verbose);
     }
 }

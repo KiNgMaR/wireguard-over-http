@@ -10,7 +10,7 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The normal suite covers framing, invalid input, bounded queues, packet expiry and CLI validation. The forwarding tests launch the built adapter, bind ephemeral local ports, and send bytes through real UDP and HTTP sockets. A mock origin also returns gateway errors and malformed bodies to check recovery. These tests require IPv4 and IPv6 loopback but no WireGuard configuration.
+The normal suite covers framing, invalid input, bounded queues, packet expiry and CLI validation. The forwarding tests launch the built adapter, bind ephemeral local ports, and send bytes through real UDP and HTTP sockets. They also check [monitoring counters](architecture.md#monitoring-counters) for both directions, rejected packets, idle polls and failed requests. A mock origin returns gateway errors and malformed bodies to check recovery. These tests require IPv4 and IPv6 loopback but no WireGuard configuration.
 
 ## WireGuard over HTTPS
 

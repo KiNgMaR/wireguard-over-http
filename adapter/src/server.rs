@@ -19,20 +19,25 @@ use constant_time_eq::constant_time_eq;
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 use tracing::{info, warn};
 
-use crate::{cli, protocol, udp::Udp};
+use crate::{cli, monitoring::Monitor, protocol, udp::Udp};
 
 struct Origin {
     udp: Udp,
     active_poll: Mutex<Option<oneshot::Sender<()>>>,
 }
 
-pub async fn run(options: cli::Server, auth: HeaderValue, limit: u16) -> Result<()> {
+pub async fn run(
+    options: cli::Server,
+    auth: HeaderValue,
+    limit: u16,
+    monitor: Monitor,
+) -> Result<()> {
     let unspecified = match options.udp_target {
         SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
     let bind = options.udp_bind.unwrap_or(SocketAddr::new(unspecified, 0));
-    let udp = Udp::bind(bind, Some(options.udp_target), limit).await?;
+    let udp = Udp::bind(bind, Some(options.udp_target), limit, monitor.clone()).await?;
     let state = Arc::new(Origin {
         udp,
         active_poll: Mutex::new(None),
@@ -40,7 +45,7 @@ pub async fn run(options: cli::Server, auth: HeaderValue, limit: u16) -> Result<
     let app = Router::new()
         .route(protocol::SEND, post(send))
         .route(protocol::RECEIVE, post(receive))
-        .route_layer(middleware::from_fn_with_state(auth, authorize))
+        .route_layer(middleware::from_fn_with_state((auth, monitor), authorize))
         .with_state(state.clone());
 
     let listener = TcpListener::bind(options.http_listen)
@@ -58,7 +63,12 @@ pub async fn run(options: cli::Server, auth: HeaderValue, limit: u16) -> Result<
     }
 }
 
-async fn authorize(State(expected): State<HeaderValue>, req: Request, next: Next) -> Response {
+async fn authorize(
+    State((expected, monitor)): State<(HeaderValue, Monitor)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let poll = req.uri().path() == protocol::RECEIVE;
     let authorized = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -75,6 +85,16 @@ async fn authorize(State(expected): State<HeaderValue>, req: Request, next: Next
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    monitor.update(|c| {
+        if response.status().is_success() {
+            c.transfers_ok += 1;
+            if poll && response.status() == StatusCode::NO_CONTENT {
+                c.empty_polls += 1;
+            }
+        } else {
+            c.transfer_errors += 1;
+        }
+    });
     response
 }
 
