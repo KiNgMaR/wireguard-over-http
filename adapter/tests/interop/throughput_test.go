@@ -18,17 +18,13 @@ import (
 
 func (r *routes) bulk(t *testing.T, w workload, dir string) []measurement {
 	flows := newCSV(t, dir, w.name+"-flows.csv",
-		"flow,route,measured_seconds,bytes_received,probes_sent,probes_lost,mbit_s")
+		"flow,route,measured_seconds,bytes_received,probes_sent,probes_lost,mbit_s,streams")
 	var results []measurement
 	for i, direction := range []string{"up", "down"} {
 		r.switchTo(t, r.https)
 		m := measurement{traffic: "icmp_" + direction, size: 56}
 		ping := r.newPinger(t, m.size)
-		sender, receiver := r.openStream(t, uint16(9300+i))
-		if direction == "down" {
-			sender, receiver = receiver, sender
-		}
-		received, stop := pump(t, sender, receiver)
+		received, stop := r.startStreams(t, uint16(9300+i*100), direction, *bulkStreams)
 		time.Sleep(2 * time.Second) // Let TCP ramp up.
 		rng := prng.New(prng.NewPCG(1234, 5678))
 		sent, lost := 0, 0
@@ -58,12 +54,37 @@ func (r *routes) bulk(t *testing.T, w workload, dir string) []measurement {
 			t.Fatalf("no TCP progress during %s", direction)
 		}
 		rate := float64(count) * 8e-6 / elapsed.Seconds()
-		fmt.Fprintf(flows, "%s,https,%.9f,%d,%d,%d,%.5f\n", direction, elapsed.Seconds(), count, sent, lost, rate)
-		t.Logf("%s %.2f Mbit/s over %.2fs, %d of %d pings timed out", direction, rate, elapsed.Seconds(), lost, sent)
+		fmt.Fprintf(flows, "%s,https,%.9f,%d,%d,%d,%.5f,%d\n", direction, elapsed.Seconds(), count, sent, lost, rate, *bulkStreams)
+		t.Logf("%s %.2f Mbit/s over %.2fs with %d TCP stream(s), %d of %d pings timed out", direction, rate, elapsed.Seconds(), *bulkStreams, lost, sent)
 		results = append(results, m)
 		time.Sleep(750 * time.Millisecond) // Drain queued packets before the next flow.
 	}
 	return results
+}
+
+// Establish every connection before starting any traffic. This gives all the
+// streams the same warm-up and measurement interval, even on a delayed link.
+func (r *routes) startStreams(t *testing.T, port uint16, direction string, count int) (*atomic.Uint64, func()) {
+	t.Helper()
+	type stream struct{ sender, receiver net.Conn }
+	streams := make([]stream, count)
+	for i := range streams {
+		a, b := r.openStream(t, port+uint16(i))
+		if direction == "down" {
+			a, b = b, a
+		}
+		streams[i] = stream{a, b}
+	}
+	var received atomic.Uint64
+	stops := make([]func(), count)
+	for i, s := range streams {
+		stops[i] = pump(t, s.sender, s.receiver, &received)
+	}
+	return &received, func() {
+		for _, stop := range stops {
+			stop()
+		}
+	}
 }
 
 func (r *routes) openStream(t *testing.T, port uint16) (net.Conn, net.Conn) {
@@ -84,11 +105,10 @@ func (r *routes) openStream(t *testing.T, port uint16) (net.Conn, net.Conn) {
 
 // Count full blocks verified by the receiving application. Bytes still in the
 // sender's TCP buffer at the end of the measurement don't count as goodput.
-func pump(t *testing.T, sender, receiver net.Conn) (*atomic.Uint64, func()) {
+func pump(t *testing.T, sender, receiver net.Conn, received *atomic.Uint64) func() {
 	data := make([]byte, 16*1024)
 	_, err := rand.Read(data)
 	check(t, err)
-	var received atomic.Uint64
 	done := make(chan error, 2)
 	go func() {
 		for {
@@ -117,7 +137,7 @@ func pump(t *testing.T, sender, receiver net.Conn) (*atomic.Uint64, func()) {
 			received.Add(uint64(len(buf)))
 		}
 	}()
-	return &received, func() {
+	return func() {
 		select {
 		case err := <-done:
 			t.Fatalf("unexpected end of TCP transfer: %v", err)

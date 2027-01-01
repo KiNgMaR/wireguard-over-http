@@ -1,6 +1,7 @@
 use std::{io, net::SocketAddr, sync::Mutex, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use socket2::SockRef;
 use tokio::{net::UdpSocket, time::sleep};
 use tracing::{debug, info, warn};
 
@@ -30,6 +31,20 @@ impl Udp {
         let socket = UdpSocket::bind(bind)
             .await
             .with_context(|| format!("binding UDP {bind}"))?;
+        // WireGuard can emit a burst while the adapter is handling HTTPS.
+        // The OS may cap this hint. Keep working with the available buffer.
+        const RECEIVE_BUFFER: usize = 4 * 1024 * 1024;
+        let udp = SockRef::from(&socket);
+        if udp
+            .recv_buffer_size()
+            .is_ok_and(|size| size < RECEIVE_BUFFER)
+            && let Err(error) = udp.set_recv_buffer_size(RECEIVE_BUFFER)
+        {
+            warn!(%error, "could not enlarge UDP receive buffer");
+        }
+        let receive_buffer = udp.recv_buffer_size().ok();
+        monitor.update(|c| c.udp_receive_buffer = receive_buffer);
+        debug!(bytes = ?receive_buffer, "UDP receive buffer");
         let local = socket.local_addr()?;
         let peer = if let Some(target) = peer {
             ensure!(

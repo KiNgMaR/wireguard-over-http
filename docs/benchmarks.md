@@ -15,14 +15,21 @@ cargo bench --locked --bench wireguard
 # Compare two ping rates with simulated delay
 cargo bench --locked --bench wireguard -- rtt50_10hz rtt50_50hz
 
-# Measure TCP upload and download with concurrent pings
+# Measure single-stream TCP upload and download with concurrent pings
 cargo bench --locked --bench wireguard -- bulk0 bulk50
+
+# Measure aggregate throughput through one tunnel at 50 ms RTT
+cargo bench --locked --bench wireguard -- bulk50 --streams 12 --monitoring
 
 # Run all eight cases in sequence, about 15 minutes after build
 cargo bench --locked --bench wireguard -- all
 ```
 
 Run one benchmark process at a time on an otherwise quiet host. Pass one or more case names after `--` in the desired order, or use `all` alone. Each case starts fresh peers and adapter processes. Cases specify their own timings and ignore the interoperability test's `WG_HTTP_RTT` and `WG_HTTP_SOAK` settings.
+
+`--streams N` sets the number of concurrent application TCP connections in each bulk test (1–64, default 1). All streams share one pair of WireGuard peers and the same two HTTPS connections. Use one stream to measure a single transfer and several to measure aggregate throughput.
+
+`--monitoring` prints [per-adapter snapshots](architecture.md#monitoring-counters) once per second for any case. Each snapshot occupies one line so both adapters can share the terminal with the test output. The verified application rate appears at the end of each transfer.
 
 | Case | Traffic | Simulated RTT | Measured per path |
 | --- | --- | ---: | --- |
@@ -32,8 +39,8 @@ Run one benchmark process at a time on an otherwise quiet host. Pass one or more
 | `local_50hz_repeat` | Repeat of `local_50hz` with fresh peers | 0 ms | 1,000 |
 | `rtt50_10hz` | 56 B ICMP at 10 pings/s | 50 ms | 1,000 |
 | `rtt50_50hz` | 56 B ICMP at 50 pings/s | 50 ms | 1,000 |
-| `bulk0` | One TCP stream and 56 B pings, HTTPS only | 0 ms | 15 s per direction |
-| `bulk50` | One TCP stream and 56 B pings, HTTPS only | 50 ms | 110 s per direction |
+| `bulk0` | TCP and concurrent 56 B pings, HTTPS only | 0 ms | 15 s per direction |
+| `bulk50` | TCP and concurrent 56 B pings, HTTPS only | 50 ms | 110 s per direction |
 
 ### Find the output
 
@@ -46,19 +53,82 @@ cat target/benchmarks/baseline/summary.csv
 
 - `summary.csv` lists the sample count and nearest-rank p50, p90 and p99 RTTs in milliseconds. Each `https_minus_direct` row subtracts the direct percentile from the HTTPS percentile **before rounding**. The two paths have separate sets of probes.
 - `<case>.csv` contains each successful probe's traffic type, payload bytes, route, block, sequence number and RTT in nanoseconds.
-- `bulk0-flows.csv` and `bulk50-flows.csv` record elapsed time, verified application bytes received, pings sent, timeouts and TCP payload rate in decimal Mbit/s. A ping that times out counts toward loss and has no RTT sample.
+- `bulk0-flows.csv` and `bulk50-flows.csv` record elapsed time, verified application bytes received, pings sent, timeouts, aggregate TCP payload rate in decimal Mbit/s and stream count. A ping that times out counts toward loss and has no RTT sample.
 
 For fixed-rate tests, the log identifies blocks where pings started more than one interval late. If this happens frequently, the sender missed the requested rate. Repeat the measurement on a quieter host with profiling and race detection disabled.
 
 ## Measured results
 
-These are the original measurements from 1 January 2027 on an Apple M3 Mac running macOS 27.3.1 arm64, with rustc 1.101.0 and Go 1.27.4. The release adapter was built from `ebc1f47`. That revision predates the Cargo benchmark target, so use the current checkout to repeat the workloads.
+Measurements were taken on 1 January 2027 on an Apple M3 Mac running macOS 27.3.1 arm64, with rustc 1.101.0 and Go 1.27.4. All tests used optimized Rust binaries. The [Linux buffer comparison](#linux-udp-receive-buffers) ran in a separate VM on that host.
 
 The numbers are a reference for this host and the local proxy. Internet routing, Cloudflare, WAN bandwidth limits and external packet loss were outside this test.
 
 All latency cells show **p50 / p90 / p99 in milliseconds**. The unloaded runs received and verified every reply.
 
-### Loopback
+### Throughput with larger batches
+
+With 50 ms of simulated RTT, 12 parallel TCP streams through a **single tunnel** delivered **552 Mbit/s up and 553 Mbit/s down**. These are separate averages over 110 seconds in each direction. The receiver counted only verified TCP payloads. The ping columns show total ICMP RTT under load, including the simulated delay.
+
+| Simulated RTT | TCP streams | Direction | TCP payload Mbit/s | Ping p50 / p90 / p99 (ms) | Timeouts / attempts |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 0 ms | 1 | Upload | 798.45 | 4.80 / 7.21 / 9.84 | 0 / 750 |
+| 0 ms | 1 | Download | 632.46 | 5.46 / 10.92 / 22.69 | 0 / 712 |
+| 50 ms | 1 | Upload | 135.57 | 115.15 / 148.17 / 162.05 | 0 / 746 |
+| 50 ms | 1 | Download | 105.15 | 136.07 / 156.41 / 160.74 | 0 / 663 |
+| 50 ms | 12 | Upload | 552.32 | 155.32 / 191.17 / 271.10 | 0 / 587 |
+| 50 ms | 12 | Download | 553.36 | 156.24 / 193.73 / 292.19 | 0 / 578 |
+
+One TCP stream reached 500 Mbit/s only on loopback without added delay. With 50 ms RTT, parallel streams kept more data in flight and gave the adapter more packets to send per HTTP round trip. Loaded ping p99 also rose, reaching 292 ms during the parallel download. Use the single-stream numbers for a single file transfer and the parallel numbers for a speed test that opens several connections.
+
+The same batch settings covered both light and heavy loads. In the sequential probe test both outboxes peaked at one packet. During the 12-stream test the client outbox peaked at 13,606 packets and the server outbox at 7,212. In one upload interval the mean HTTP body size reached 8,387,910 bytes, within 1 KiB of the 8 MiB limit. Neither adapter reported queue evictions, expired packets, failed transfers or UDP errors. These counters cannot detect kernel drops or TCP retransmissions.
+
+The largest resident memory samples in the parallel run were **62.1 MiB for the client and 52.5 MiB for the server**. Each adapter's RSS was sampled about every two seconds with `ps`. The figures exclude the WireGuard peers and TLS proxy and do not establish an upper bound on process memory. See [batching and memory bounds](architecture.md#batching-and-memory-bounds) for the enforced limits.
+
+A second 12-stream run at 50 ms RTT used the default mode with monitoring off. It reached **595.92 Mbit/s up and 567.65 Mbit/s down**. The 609 upload pings measured 150.30 / 181.49 / 242.78 ms and the 590 download pings measured 151.95 / 196.64 / 299.74 ms. All returned. A single run in each mode cannot isolate monitoring overhead from run-to-run variation.
+
+To repeat the measurements, run these commands separately.
+
+```sh
+cargo bench --locked --bench wireguard -- bulk50 --streams 12 --monitoring
+cargo bench --locked --bench wireguard -- warm bulk0 bulk50 --monitoring
+cargo bench --locked --bench wireguard -- bulk50 --streams 12
+```
+
+### Unloaded loopback latency with larger batches
+
+Each row uses 20,000 sequential probes per path. The adapter sends one packet immediately when the request loop is free.
+
+| Traffic | Direct WireGuard | WireGuard over HTTPS | Added RTT |
+| --- | ---: | ---: | ---: |
+| ICMP 56 B | 0.042 / 0.046 / 0.075 | 0.161 / 0.213 / 0.376 | 0.119 / 0.167 / 0.301 |
+| ICMP 1,392 B | 0.048 / 0.052 / 0.100 | 0.172 / 0.209 / 0.435 | 0.124 / 0.156 / 0.335 |
+| UDP 56 B | 0.044 / 0.048 / 0.064 | 0.166 / 0.227 / 0.499 | 0.122 / 0.179 / 0.435 |
+| UDP 1,392 B | 0.050 / 0.056 / 0.126 | 0.173 / 0.198 / 0.381 | 0.123 / 0.142 / 0.255 |
+
+### Linux UDP receive buffers
+
+The `bulk0` workload ran twice in one Alpine Linux ARM64 VM with two virtual CPUs, 512 MiB of memory and Linux 6.12.115. Both adapters, both WireGuard peers and the proxy ran inside the guest. Each run used four TCP streams, 15 seconds per direction and no added delay. Only the guest's `net.core.rmem_max` changed between runs. The adapter requested 4 MiB in both cases.
+
+| Guest limit (bytes) | Reported UDP rcvbuf | TCP up / down (Mbit/s) | Kernel receive drops | Ping timeouts / attempts | Ping p99 up / down (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 212,992 | 416 KiB | 903.66 / 907.54 | 12,573 | 3 / 1,503 | 3.60 / 4.03 |
+| 4,194,304 | 8 MiB | 1,035.23 / 1,069.49 | 0 | 0 / 1,133 | 24.77 / 26.98 |
+
+Both runs reported **zero outbox drops**. Kernel drops are the change in the guest-wide UDP `RcvbufErrors` counter in `/proc/net/snmp`. The larger buffer absorbed bursts before they reached the outbox. Throughput rose and the tail of the ping distribution got longer. See [checking Linux UDP drops](architecture.md#checking-linux-udp-drops) for how to distinguish these two queues.
+
+To run this workload on a Linux host with its current buffer policy, use
+
+```sh
+GOMEMLIMIT=200MiB cargo bench --locked --bench wireguard -- bulk0 --streams 4 --monitoring
+```
+
+The VM ran precompiled binaries. Both runs set the Go runtime's memory target because an earlier run without it exhausted the small guest's memory. This setting applies to the test harness. The Rust adapters have their own bounds.
+
+## Historical baseline
+
+The original measurements below used release build `ebc1f47`, which limited batches to 32 packets and 64 KiB. That revision predates the Cargo benchmark target. Use the current checkout to repeat the workloads.
+
+### Original loopback measurements
 
 | Traffic | Direct WireGuard | WireGuard over HTTPS | Added RTT |
 | --- | ---: | ---: | ---: |
@@ -71,7 +141,7 @@ All latency cells show **p50 / p90 / p99 in milliseconds**. The unloaded runs re
 
 At 50 pings/s the median overhead stayed near 1 ms, while p99 varied considerably. Five HTTPS probes in the first run and four direct probes in the repeat started more than one 20 ms interval late. All were retained. Timing starts at the actual send, so the scheduling slip before sending is excluded.
 
-### Simulated 50 ms round trip
+### Original simulated 50 ms round trip
 
 | Traffic | Direct WireGuard | WireGuard over HTTPS | Added RTT |
 | --- | ---: | ---: | ---: |
@@ -82,7 +152,7 @@ At 50 pings/s the median overhead stayed near 1 ms, while p99 varied considerabl
 
 The **ping rate** made a large difference. A pending receive poll can return an isolated reply while the upload completes. At 50 pings/s, new packets arrive every 20 ms and each HTTP request takes over 50 ms. With [one request in flight per direction](architecture.md#two-independent-requests), packets can wait for the next batch on both legs.
 
-### Ping during a sustained TCP transfer
+### Original single-stream throughput
 
 | Link | TCP direction | TCP payload Mbit/s | Ping p50 / p90 / p99 (ms) | Timeouts / attempts |
 | --- | --- | ---: | ---: | ---: |
@@ -91,7 +161,7 @@ The **ping rate** made a large difference. A pending receive poll can return an 
 | 50 ms simulated | Upload | 5.71 | 237.33 / 310.52 / 329.71 | 0 / 405 |
 | 50 ms simulated | Download | 5.52 | 170.22 / 241.86 / 276.97 | 1 / 521 |
 
-The [32-packet batch limit](architecture.md#http-protocol-v1) helps explain the drop in throughput. At exactly 50 ms per batch, 32 full 1,392-byte UDP payloads per cycle would carry about 7.13 Mbit/s per direction. TCP has its own overhead and the measured request cycles take longer. The 128-packet queue can hold four such batches.
+That build limited each batch to 32 packets and 64 KiB, with a 128-packet outbox. At exactly 50 ms per batch, 32 full 1,392-byte UDP payloads per cycle would carry about 7.13 Mbit/s per direction. TCP has its own overhead and the measured request cycles take longer.
 
 ## Measurement method
 
@@ -99,4 +169,4 @@ The [32-packet batch limit](architecture.md#http-protocol-v1) helps explain the 
 - **Network delay.** In the 50 ms cases a UDP forwarder delays each direct datagram by 25 ms. The [TLS proxy](../adapter/tests/interop/proxy_test.go) waits 25 ms before forwarding each request and 25 ms before returning each response. Host scheduling, forwarding and timer overshoot are included in observed RTTs.
 - **Echoes.** The client times each probe from write to reply read on a monotonic clock. The remote peer's IP stack answers actual IPv4 ICMP Echo Requests. UDP echoes use sockets inside the tunnel. A 1,392-byte payload plus 20 bytes of IPv4 and 8 bytes of ICMP or UDP fills the 1,420-byte tunnel MTU.
 - **Timing.** Handshakes and warm-up probes are excluded. Sequential probes wait for the preceding reply. Fixed-rate pings follow a schedule that allows overlapping requests. A missing or invalid reply fails an unloaded run.
-- **Load.** The [TCP test](../adapter/tests/interop/throughput_test.go) runs one upload, then one download, with two seconds of warm-up per direction. It verifies received 16 KiB blocks. Concurrent pings have a 1.5 s timeout and one outstanding request. After each probe, the test waits 15 ms on loopback or a uniformly varied 0–60 ms with delay to sample different parts of the batch cycle.
+- **Load.** The [TCP test](../adapter/tests/interop/throughput_test.go) runs an upload, then a download. It establishes all requested streams before starting a two-second warm-up in each direction. The receiver verifies full 16 KiB blocks on every stream and sums their bytes over the same timed interval. Concurrent pings have a 1.5 s timeout and one outstanding request. After each probe, the test waits 15 ms on loopback or a uniformly varied 0–60 ms with delay to sample different parts of the batch cycle.

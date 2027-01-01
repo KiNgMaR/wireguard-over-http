@@ -210,7 +210,16 @@ func stream(t *testing.T, from, to *peer) {
 // from its startup log. This avoids races between reserving and binding a port.
 func startAdapter(t *testing.T, ready string, args ...string) string {
 	t.Helper()
+	if *monitoring {
+		args = append(args, "--monitoring")
+	}
 	cmd := exec.Command(os.Getenv("WG_HTTP_BIN"), args...)
+	if *monitoring {
+		// Both adapters share stdout with the test runner. Two live displays
+		// would reposition the same cursor and overwrite each other's output.
+		cmd.Env = append(cmd.Environ(), "TERM=dumb")
+		cmd.Stdout = os.Stdout
+	}
 	logs, err := cmd.StderrPipe()
 	check(t, err)
 	check(t, cmd.Start())

@@ -24,9 +24,13 @@ sequenceDiagram
     B->>S: UDP handshake response
     S-->>P: 200 with a binary batch
     P-->>C: Complete the receive request
-    C->>A: UDP from the local adapter port
-    C->>P: POST /v1/receive again
-    P->>S: Hold the next request
+    Note over C: Validate the complete batch
+    par Forward in order
+        C->>A: UDP from the local adapter port
+    and Start the next poll
+        C->>P: POST /v1/receive again
+        P->>S: Hold the next request
+    end
     S-->>P: 204 if the wait expires
     P-->>C: Poll again
 ```
@@ -34,7 +38,7 @@ sequenceDiagram
 The client has separate HTTP/1.1 connection pools for sends and receives, each with a single request in flight. It reuses TCP connections as long as possible. `TCP_NODELAY` is enabled on outgoing client sockets and on incoming origin sockets. Intermediaries control their own connections.
 
 - **Upload** begins when a datagram arrives. The client includes other packets already waiting, without a batching delay. Nothing is sent on an idle upload connection.
-- **Download** starts at client startup. The origin waits for the first queued datagram and returns a finite response immediately, or finishes empty after `--poll-seconds` (1–60, default 20). The client polls again after either outcome.
+- **Download** starts at client startup. The origin returns a finite response as soon as a datagram is available. If the wait reaches `--poll-seconds` (1–60, default 20), the origin returns an empty response and the client polls again. After validating a nonempty response, the client can start the next poll while forwarding a large batch to UDP. It finishes forwarding that batch before processing the next one.
 - **Reconnect** runs separately in each direction. Connection establishment has a five-second timeout. Each upload allows ten seconds in total, and each poll allows its requested wait plus ten seconds. Failures back off from 250 ms to five seconds. A successful transfer resets the delay.
 
 Finite requests allow a proxy to buffer a complete HTTP message. The design needs no streaming request bodies, connection upgrades or inbound connections to the client host. Each active direction still pays roughly one HTTP round trip per batch, and TCP retransmissions can delay later packets on that connection.
@@ -98,7 +102,7 @@ The client appends each path to `--server`. For a base URL ending in `/wg`, rout
 | `POST /v1/send` | Binary batch | `204` after the UDP sends succeed locally |
 | `POST /v1/receive` | Empty body, `X-Poll-Seconds: N` | `200` with a binary batch, or `204` on timeout |
 
-Binary bodies use `Content-Type: application/octet-stream`. A batch has 1–32 records and occupies at most 65,536 bytes including prefixes. Each record contains a two-byte unsigned length in network byte order followed by exactly that many UDP payload bytes. Zero-length records are invalid. The receiver validates the whole batch before forwarding any packet.
+Binary bodies use `Content-Type: application/octet-stream`. A batch has 1–8,192 records and occupies at most 8 MiB (8,388,608 bytes) including prefixes. Each record contains a two-byte unsigned length in network byte order followed by exactly that many UDP payload bytes. Zero-length records are invalid. The receiver validates the whole batch before forwarding any packet.
 
 ```text
 00 03  01 02 03   00 01  ff
@@ -106,13 +110,30 @@ Binary bodies use `Content-Type: application/octet-stream`. A batch has 1–32 r
   3    packet 1     1    packet 2
 ```
 
-Each UDP reader keeps a FIFO of at most 128 datagrams. Overflow drops the oldest entry. Packets that have spent three seconds or more waiting are discarded when a batch is assembled. This bounds queueing during outages. An in-flight HTTP message can take longer. If a response is lost, the client cannot determine whether a POST was delivered. It discards that batch and continues with fresh traffic. WireGuard and the protocols inside it handle loss.
+## Batching and memory bounds
+
+The adapter sends immediately when the request loop is free. If a previous request is still in flight, arriving packets accumulate. The next batch takes as many complete packets as will fit, in arrival order. Both packet and byte limits apply independently. A large limit adds no timer to a handshake or ping.
+
+| Resource | Bound | When reached |
+| --- | --- | --- |
+| HTTP batch | 8,192 datagrams or 8 MiB including prefixes | Leave the next whole packet queued. Reject inbound bodies over the limit. |
+| UDP outbox per process | 16,384 datagrams or 32 MiB of payloads | Evict the oldest packets until the new arrival fits. |
+| Queued packet age | 3 seconds | Discard stale packets when assembling a batch. In-flight messages can take longer. |
+| Buffered operations at the origin | 8 shared slots | Return HTTP 429 when all slots are occupied. A pair normally uses one upload and one poll. |
+
+The origin gives each request body five seconds to arrive. It checks declared lengths before reserving memory and checks incoming chunks as they arrive. A download keeps its slot until the HTTP layer releases the response bytes. The client reuses its download buffer across polls. These bounds cover adapter queues and bodies. Process memory also includes HTTP, TLS and allocator overhead.
+
+At 500 Mbit/s, one 50 ms round trip represents 3,125,000 bytes of application data. Larger batches leave room for framing and local forwarding time. For a slow link, sending a large body can take much longer than a round trip. Watch the oldest queued packet and the drop rate during sustained transfers. See [the benchmark measurements](benchmarks.md) for the effect of traffic patterns and link delay.
+
+Both adapters ask the OS for a 4 MiB UDP receive buffer if the existing buffer is smaller. Local kernel limits may cap the request. Use `--monitoring` or `-v` at startup to see the reported value. [Check the socket separately](#checking-linux-udp-drops) when packets go missing before a UDP read.
+
+If a response is lost, the client cannot determine whether a POST was delivered. It discards that batch and continues with fresh traffic. WireGuard and the protocols inside it handle loss.
 
 ## Proxy and trust boundary
 
 Use HTTPS on the public side and keep the origin listener private. A proxy that terminates TLS can read the bearer token and see packet sizes and timing. This includes [Cloudflare when it terminates TLS at the edge](https://developers.cloudflare.com/ssl/concepts/). The WireGuard payload stays encrypted between peers. Protect every hop from the proxy to the server adapter and keep the `Authorization` header out of logs.
 
-The client verifies the HTTPS certificate using platform trust or only the PEM roots in `--ca-cert`. It never follows redirects. Preserve both POST paths, binary content, authorization and poll headers. Route both paths to the same process, disable caching and automatic POST replay, and keep the poll duration below the shortest proxy timeout. See [Cloudflare's connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/) for the separate timeout layers. Actual Cloudflare configuration and validation are outside this repository.
+The client verifies the HTTPS certificate using platform trust or only the PEM roots in `--ca-cert`. It never follows redirects. Preserve both POST paths, binary content, authorization and poll headers. Allow 8 MiB request and response bodies. Route both paths to the same process, disable caching and automatic POST replay, and keep the poll duration below the shortest proxy timeout. See [Cloudflare's connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/) for the separate timeout layers. Actual Cloudflare configuration and validation are outside this repository.
 
 ## Monitoring counters
 
@@ -122,17 +143,31 @@ The client outbox carries **uploads** and the server outbox carries **downloads*
 
 | Display and snapshot fields | Meaning |
 | --- | --- |
+| UDP rcvbuf (`udp_rcvbuf_bytes`) | Kernel receive buffer reported by the socket at startup, when available. The dashboard shows KiB. This is separate from the outbox. |
 | UDP in (`udp_in_*`) | Valid datagrams accepted from the local UDP socket, including any later dropped from the queue. |
 | Batched (`batched_*`) | Datagrams taken from the outbox for an HTTP upload or poll response. This counts work before delivery is known. |
 | UDP out (`udp_out_*`) | Successful local UDP sends from HTTP batches received in the opposite direction. |
-| Outbox (`queue`, `queue_bytes`, `peak`, `oldest_ms`) | Current depth/capacity in packets, queued UDP payload bytes, highest packet count since startup, and age of the oldest queued packet in milliseconds. Age is zero for an empty queue. |
-| Batches (`batches`, `avg_packets`, `limit`) | Total nonempty batches formed, mean packets per batch in the latest interval (zero when idle), and packet limit. The byte limit can fill a batch sooner. |
-| Full (`drops_full`, `new_full`, `full_pct`) | Total oldest-packet evictions, evictions in the latest interval, and the percentage of accepted arrivals that triggered an eviction in that interval. |
+| Outbox (`queue`, `queue_bytes`, `queue_byte_limit`, `peak`, `oldest_ms`) | Current depth and capacity in packets and UDP payload bytes, highest packet count since startup, and age of the oldest queued packet in milliseconds. The dashboard displays payload sizes in KiB. Age is zero for an empty queue. |
+| Batches (`batches`, `avg_packets`, `limit`, `avg_body_bytes`, `body_limit`) | Total nonempty batches formed, mean packet count and mean framed body size over the latest interval, with their respective limits. Both averages are zero when idle. Body size includes the record prefixes. The dashboard displays it in KiB. |
+| Full (`drops_full`, `new_full`, `full_pct`) | Total oldest-packet evictions, evictions in the latest interval, and the percentage of accepted arrivals that triggered at least one eviction in that interval. A byte-limited queue can evict several packets per arrival. |
 | Other drops (`expired`, `invalid`, `no_peer`) | Cumulative packets discarded at dequeue after three seconds, rejected on UDP input, or discarded before the client learned its local WireGuard endpoint, respectively. |
 | Transfers (`transfers_ok`, `empty_polls`, `failed`) | Completed operations in both directions. Successful operations include idle polls. Failures include client connection and validation errors or non-2xx responses produced by the server's two adapter routes, including authentication failures. |
 | UDP errors (`udp_errors`) | Failed UDP send or receive operations. A send error can also fail the transfer. |
 
 During a download, compare the server's **Batched** row with the client's **UDP out** row over several intervals. A growing queue and repeated full batches indicate that arrivals outpace polling. The full percentage measures local queue pressure only. It cannot measure end-to-end loss or confirm that WireGuard accepted the packets.
+
+### Checking Linux UDP drops
+
+The kernel can discard packets before they reach **UDP in**. If throughput stalls with a healthy outbox, check the UDP socket during the transfer.
+
+```sh
+ss -uanmp
+sysctl net.core.rmem_max
+```
+
+Find the adapter's local UDP port in the output. Compare the `skmem` fields over time. `rb` is the receive buffer size and an increasing `d` indicates socket drops. See [ss(8)](https://man7.org/linux/man-pages/man8/ss.8.html).
+
+Linux caps a normal receive-buffer request at `net.core.rmem_max` and reports twice the granted size to account for bookkeeping. For example, a 212,992-byte cap can appear as 416 KiB in the dashboard. See [SO_RCVBUF in socket(7)](https://man7.org/linux/man-pages/man7/socket.7.html). If socket drops persist, reduce the offered load or review the host's receive-buffer policy. The adapter leaves system settings unchanged. Restart it after a limit change so the socket can request the larger buffer.
 
 ## Troubleshooting
 
@@ -144,7 +179,8 @@ Use `-v` on both processes to see batch sizes and dropped packets. Stop either p
 | HTTP 404, redirect or HTML | Check path rewriting and that the URL reaches the adapter directly. |
 | HTTP 409 | A newer authenticated poll displaced an older one. Repeated conflicts suggest two clients sharing one origin. |
 | HTTP 400, 413 or 415 | Check framing, header values, matching datagram limits and proxy body limits. |
+| HTTP 408 or 429 from the adapter | Check slow uploads, stalled response readers, proxy retries and extra clients sharing an origin. |
 | HTTP 502 or UDP errors | Check the WireGuard listen port, address family and origin connectivity. |
-| `outbox full` | Check `--monitoring` on the reporting side. Each new full drop evicts one old packet. If drops persist, reduce the offered load and check transfer errors and queue age. |
+| `outbox full` | Check `--monitoring` on the reporting side. Each message means the adapter evicted one or more old packets. If drops persist, reduce the offered load and check transfer errors and queue age. |
 | Handshake works but larger transfers stall | Check WireGuard interface MTUs and the outer datagram cap on both ends. |
 | Traffic stops after enabling the VPN | Verify the physical route to the HTTPS hostname and that DNS still works outside the tunnel. |

@@ -15,6 +15,8 @@ import (
 var (
 	runBenchmarks = flag.Bool("wg-bench", false, "run the requested WireGuard workloads")
 	benchmarkDir  = flag.String("wg-out", "", "new or empty benchmark output directory")
+	bulkStreams   = flag.Int("wg-streams", 1, "concurrent TCP streams per bulk transfer")
+	monitoring    = flag.Bool("wg-monitoring", false, "print live adapter counters")
 )
 
 type workload struct {
@@ -64,6 +66,9 @@ func TestBenchmarks(t *testing.T) {
 	check(t, err)
 	if len(selected) == 0 || os.Getenv("WG_HTTP_BIN") == "" {
 		t.Fatal("run with cargo bench --bench wireguard")
+	}
+	if *bulkStreams < 1 || *bulkStreams > 64 {
+		t.Fatal("expected 1 to 64 TCP streams")
 	}
 	dir, err := outputDirectory(*benchmarkDir)
 	check(t, err)

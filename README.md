@@ -44,7 +44,13 @@ To compare direct WireGuard with the HTTPS adapter using ICMP ping and UDP echo,
 cargo bench --locked --bench wireguard
 ```
 
-See [Benchmarks and results](docs/benchmarks.md) for p50, p90 and p99 latency, simulated network delay and TCP throughput under load. [Testing](docs/testing.md) covers longer runs that exercise rekeying.
+For a speed test, run 12 parallel TCP streams through a single WireGuard tunnel with 50 ms of simulated round-trip delay. This measures upload and download separately and prints both adapters' counters.
+
+```sh
+cargo bench --locked --bench wireguard -- bulk50 --streams 12 --monitoring
+```
+
+See [Benchmarks and results](docs/benchmarks.md) for single-stream and aggregate throughput, p50, p90 and p99 ping latency, and test conditions. [Testing](docs/testing.md) covers longer runs that exercise rekeying.
 
 ## Connect a pair
 
@@ -94,15 +100,16 @@ target/release/wg-http server --token-file wg-http.token --monitoring
 
 The **server outbox** holds downloads and the **client outbox** holds uploads. Compare **UDP in** with **Batched** to see how quickly the adapter drains that queue into HTTP messages. **UDP out** shows the opposite direction, from HTTP to the local WireGuard peer.
 
-If you see `full 32 (+3, 1.50%)`, the adapter has evicted 32 packets since startup. Three incoming packets triggered evictions in the latest interval, or 1.5% of accepted arrivals. A high peak with no new drops can reflect an earlier burst.
+If you see `full 32 (+3, 1.50%)`, the adapter has evicted 32 packets since startup, including three in the latest interval. In that interval, 1.5% of accepted arrivals triggered evictions. One large packet can displace several small ones. A high peak with no new drops can reflect an earlier burst.
 
-Redirect stdout to save one plain-text snapshot per second. Logs stay on stderr. During a speed test, leave `-v` off to keep individual drop messages from scrolling past the dashboard. See [Monitoring counters](docs/architecture.md#monitoring-counters) for units, queue age and transfer errors.
+Redirect stdout to save one plain-text snapshot per second. Logs stay on stderr. During a speed test, leave `-v` off to keep individual drop messages from scrolling past the dashboard. See [Monitoring counters](docs/architecture.md#monitoring-counters) for units, queue age and transfer errors. If packets go missing with no outbox drops, [check the Linux UDP socket](docs/architecture.md#checking-linux-udp-drops).
 
 ## Operating limits
 
 - Run **one client per server process and token**. Use separate ports, tokens and origin routes for additional pairs.
 - Both listeners default to loopback. The server speaks plain HTTP. The client permits plain HTTP only to a literal loopback IP for local testing.
 - `--max-datagram` (alias `--mtu`) defaults to 2048 bytes on each adapter. It limits the **outer UDP payload**, including WireGuard framing. Set the tunnel interface MTU separately in WireGuard.
-- Congestion, outages and reconnects can lose packets. Queues are bounded, and failed uploads are never deliberately replayed. Expect TCP head-of-line blocking and extra HTTP round trips.
+- Each HTTP request or response carries whatever is ready, up to 8,192 packets or 8 MiB including framing. A single packet can leave immediately. Configure the proxy to accept bodies up to 8 MiB in both directions.
+- Each outbox holds up to 16,384 packets or 32 MiB of UDP payloads. Congestion, outages and reconnects can lose packets. Failed uploads are never deliberately replayed. Expect TCP head-of-line blocking and extra HTTP round trips.
 
 Use `wg-http client --help` or `wg-http server --help` for all options. See [Architecture and protocol](docs/architecture.md) for framing, routing, proxy requirements and troubleshooting.

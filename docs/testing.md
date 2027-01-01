@@ -10,7 +10,9 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-The normal suite covers framing, invalid input, bounded queues, packet expiry and CLI validation. The forwarding tests launch the built adapter, bind ephemeral local ports, and send bytes through real UDP and HTTP sockets. They also check [monitoring counters](architecture.md#monitoring-counters) for both directions, rejected packets, idle polls and failed requests. A mock origin returns gateway errors and malformed bodies to check recovery. These tests require IPv4 and IPv6 loopback but no WireGuard configuration.
+The normal suite covers framing, invalid input, the packet and byte limits on queues, packet expiry and CLI validation. The forwarding tests launch the built adapter, bind ephemeral local ports, and send bytes through real UDP and HTTP sockets. They check that large batches preserve packet order and boundaries and that [monitoring counters](architecture.md#monitoring-counters) account for both directions, rejected packets, idle polls and failed requests.
+
+The HTTP tests split records across HTTP chunks and hold uploads open with `Expect: 100-continue` to check that excess requests receive HTTP 429 and slots become available again. A mock origin returns gateway errors, oversized replies and malformed bodies to check recovery. The suite requires IPv4 and IPv6 loopback but no WireGuard configuration.
 
 ## WireGuard over HTTPS
 
@@ -23,7 +25,7 @@ cargo test --locked --test interop -- --ignored --nocapture
 The test creates fresh WireGuard keys, an adapter token and a temporary certificate authority. It uses ephemeral ports and requires permission to bind sockets. The packets travel on loopback. The harness leaves system WireGuard profiles, routing tables, DNS and trust stores unchanged.
 
 ```mermaid
-flowchart LR
+flowchart TD
     A["In-memory TUN A"] <--> WA["wireguard-go A"]
     WA <-->|UDP| C["Rust client"]
     C <-->|"HTTPS · relay.test"| R["Local TLS proxy"]
@@ -61,6 +63,15 @@ cargo bench --locked --bench wireguard -- rtt50_10hz rtt50_50hz
 ```
 
 The benchmark cases specify their own delay and duration. `WG_HTTP_RTT` and `WG_HTTP_SOAK` apply only to the interoperability test.
+
+To compare a single TCP connection with a speed test, run these separately on a quiet machine. Each command measures upload and download for 110 seconds apiece. Both use the same local proxy and simulated 50 ms round trip.
+
+```sh
+cargo bench --locked --bench wireguard -- bulk50 --monitoring
+cargo bench --locked --bench wireguard -- bulk50 --streams 12 --monitoring
+```
+
+Compare the verified payload rates in `bulk50-flows.csv` with ping percentiles in `summary.csv`. During an upload, watch the client outbox. During a download, watch the server outbox. Compare cumulative counters before and after the transfer to distinguish a short burst of drops from ongoing congestion.
 
 ## Two-host check
 

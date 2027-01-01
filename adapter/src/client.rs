@@ -1,8 +1,8 @@
-use std::{fs, net::SocketAddr, time::Duration};
+use std::{fs, net::SocketAddr, pin::pin, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{
-    Certificate, Client, RequestBuilder, StatusCode, Url,
+    Certificate, Client, RequestBuilder, Response, StatusCode, Url,
     header::{self, HeaderValue},
 };
 use tokio::time::{Instant, sleep};
@@ -26,7 +26,7 @@ pub async fn run(
     tokio::select! {
         _ = udp.read_loop() => unreachable!(),
         _ = run_loop("upload", &udp.monitor, || upload.send(&udp)) => unreachable!(),
-        _ = run_loop("download", &udp.monitor, || download.receive(&udp, options.poll_seconds)) => unreachable!(),
+        _ = download.receive_loop(&udp, options.poll_seconds) => unreachable!(),
     }
 }
 
@@ -106,10 +106,45 @@ impl Link {
         Ok(Transfer::Batch)
     }
 
-    async fn receive(&self, udp: &Udp, seconds: u64) -> Result<Transfer> {
+    async fn receive_loop(&self, udp: &Udp, seconds: u64) {
+        let mut body = Vec::new();
+        let mut poll = pin!(self.poll(seconds));
+        let mut ready = None;
+        run_loop("download", &udp.monitor, async || {
+            let response = match ready.take() {
+                Some(response) => response,
+                None => poll.as_mut().await,
+            };
+            // Replace the completed future on every path, including errors.
+            // A new HTTP request starts only when we first poll it.
+            poll.set(self.poll(seconds));
+            let Some(response) = response? else {
+                return Ok(Transfer::EmptyPoll);
+            };
+
+            read_batch(response, &mut body).await?;
+            let packets = protocol::decode(&body, udp.limit)?;
+            // The previous HTTP body is fully validated. While a large UDP
+            // burst drains, use its socket waits to start the next long poll.
+            // Always finish sending this batch before processing another.
+            let mut forwarding = pin!(udp.forward(&packets));
+            tokio::select! {
+                biased;
+                result = forwarding.as_mut() => result?,
+                response = poll.as_mut() => {
+                    ready = Some(response);
+                    forwarding.await?;
+                }
+            }
+            Ok(Transfer::Batch)
+        })
+        .await
+    }
+
+    async fn poll(&self, seconds: u64) -> Result<Option<Response>> {
         let started = Instant::now();
         let wait = Duration::from_secs(seconds);
-        let mut response = self
+        let response = self
             .post()
             .timeout(wait + REQUEST_TIMEOUT)
             .header(protocol::POLL_SECONDS, seconds)
@@ -121,7 +156,7 @@ impl Link {
                 started.elapsed() >= wait / 2,
                 "empty poll returned too early"
             );
-            return Ok(Transfer::EmptyPoll);
+            return Ok(None);
         }
         ensure!(
             response.status() == StatusCode::OK,
@@ -132,24 +167,32 @@ impl Link {
             protocol::is_binary(response.headers()),
             "expected a binary response"
         );
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                body.len() + chunk.len() <= protocol::MAX_BODY,
-                "response too large"
-            );
-            body.extend_from_slice(&chunk);
-        }
-        let packets = protocol::decode(&body, udp.limit)?;
-        udp.forward(&packets).await?;
-        Ok(Transfer::Batch)
+        Ok(Some(response))
     }
+}
+
+async fn read_batch(mut response: Response, body: &mut Vec<u8>) -> Result<()> {
+    // Reuse storage across polls, including responses without Content-Length.
+    // Keep checking each chunk independently of the advertised size.
+    body.clear();
+    if let Some(size) = response.content_length() {
+        ensure!(size <= protocol::MAX_BODY as u64, "response too large");
+        body.reserve_exact(size as usize);
+    }
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= protocol::MAX_BODY,
+            "response too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(())
 }
 
 async fn run_loop(
     direction: &str,
     monitor: &Monitor,
-    transfer: impl AsyncFn() -> Result<Transfer>,
+    mut transfer: impl AsyncFnMut() -> Result<Transfer>,
 ) {
     const INITIAL: Duration = Duration::from_millis(250);
     let mut backoff = INITIAL;

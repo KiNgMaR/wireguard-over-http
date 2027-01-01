@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result};
 use axum::{
     Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, HttpBody},
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -16,7 +16,12 @@ use axum::{
     serve::ListenerExt,
 };
 use constant_time_eq::constant_time_eq;
-use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+use http_body_util::BodyExt;
+use tokio::{
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    time::timeout,
+};
 use tracing::{info, warn};
 
 use crate::{cli, monitoring::Monitor, protocol, udp::Udp};
@@ -24,6 +29,20 @@ use crate::{cli, monitoring::Monitor, protocol, udp::Udp};
 struct Origin {
     udp: Udp,
     active_poll: Mutex<Option<oneshot::Sender<()>>>,
+    batches: Arc<Semaphore>,
+}
+
+// Keep a slot until HTTP releases the response bytes. A slow reader can
+// retain a full batch even after its poll handler has returned.
+struct Download {
+    body: Vec<u8>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Download {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
 }
 
 pub async fn run(
@@ -41,6 +60,9 @@ pub async fn run(
     let state = Arc::new(Origin {
         udp,
         active_poll: Mutex::new(None),
+        // A pair normally uses two slots. Allow overlap during reconnects,
+        // but bound the number of large bodies buffered at the origin.
+        batches: Arc::new(Semaphore::new(8)),
     });
     let app = Router::new()
         .route(protocol::SEND, post(send))
@@ -98,11 +120,29 @@ async fn authorize(
     response
 }
 
-async fn read_body(body: Body, limit: usize) -> Result<axum::body::Bytes, StatusCode> {
-    timeout(Duration::from_secs(5), to_bytes(body, limit))
-        .await
-        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)
+async fn read_body(mut body: Body, limit: usize) -> Result<Vec<u8>, StatusCode> {
+    let size = body.size_hint().exact().unwrap_or_default();
+    if size > limit as u64 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    // Collect into one buffer so many small HTTP chunks cannot consume a
+    // second batch's worth of memory (or more) in retained frame metadata.
+    timeout(Duration::from_secs(5), async {
+        let mut data = Vec::with_capacity(size as usize);
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+            if let Some(chunk) = frame.data_ref() {
+                if chunk.len() > limit - data.len() {
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                data.extend_from_slice(chunk);
+            }
+        }
+        Ok(data)
+    })
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
 }
 
 async fn send(
@@ -113,6 +153,10 @@ async fn send(
     if !protocol::is_binary(&headers) {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
+    let _slot = state
+        .batches
+        .try_acquire()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let body = read_body(body, protocol::MAX_BODY).await?;
     let packets = protocol::decode(&body, state.udp.limit).map_err(|_| StatusCode::BAD_REQUEST)?;
     state.udp.forward(&packets).await.map_err(|error| {
@@ -133,6 +177,11 @@ async fn receive(
         .filter(|value| (1..=60).contains(value))
         .ok_or(StatusCode::BAD_REQUEST)?;
     read_body(body, 0).await?;
+    let slot = state
+        .batches
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
 
     // A proxy can leave the old origin request alive after the client disconnects.
     // Replacing its sender retires it before it can consume a fresh reply.
@@ -143,9 +192,31 @@ async fn receive(
         _ = retired => Err(StatusCode::CONFLICT),
         result = timeout(Duration::from_secs(seconds), state.udp.outbox.next_batch()) => {
             match result {
-                Ok(batch) => Ok(([(header::CONTENT_TYPE, protocol::MEDIA_TYPE)], batch).into_response()),
+                Ok(body) => {
+                    let batch = Bytes::from_owner(Download { body, _slot: slot });
+                    Ok(([(header::CONTENT_TYPE, protocol::MEDIA_TYPE)], batch).into_response())
+                }
                 Err(_) => Ok(StatusCode::NO_CONTENT.into_response()),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_bytes_keep_their_slot_until_the_transport_releases_them() {
+        let slots = Arc::new(Semaphore::new(1));
+        let body = Bytes::from_owner(Download {
+            body: vec![1; 16],
+            _slot: slots.clone().try_acquire_owned().unwrap(),
+        });
+        let pending = body.slice(8..);
+        drop(body);
+        assert_eq!(slots.available_permits(), 0);
+        drop(pending);
+        assert_eq!(slots.available_permits(), 1);
     }
 }
