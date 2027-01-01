@@ -1,30 +1,30 @@
 # How the adapter works
 
-The HTTP origin represents one WireGuard peer. It holds a single connected UDP socket for its entire lifetime. Closing a TCP connection, finishing a poll or changing the Mac's external IP does not change the UDP source port seen by the Linux WireGuard server.
+The server adapter holds a single connected UDP socket for its entire lifetime. The server-side WireGuard peer sees a stable UDP source port across polls, HTTPS reconnects and changes to the client's external IP address.
 
 ## Two independent requests
 
 ```mermaid
 sequenceDiagram
-    participant M as Mac WireGuard
-    participant C as Mac adapter
+    participant A as WireGuard on client
+    participant C as wg-http client
     participant P as HTTPS proxy
-    participant S as Linux adapter
-    participant L as Linux WireGuard
+    participant S as wg-http server
+    participant B as WireGuard on server
 
     C->>P: POST /v1/receive, wait up to 20 s
     P->>S: Hold request for a reply
     Note over C,S: The receive connection stays open during upload
-    M->>C: UDP handshake initiation
+    A->>C: UDP handshake initiation
     C->>P: POST /v1/send with a binary batch
     P->>S: Forward upload
-    S->>L: UDP from a stable port
+    S->>B: UDP from a stable port
     S-->>P: 204 No Content
     P-->>C: 204 No Content
-    L->>S: UDP handshake response
+    B->>S: UDP handshake response
     S-->>P: 200 with a binary batch
     P-->>C: Complete the receive request
-    C->>M: UDP from the local adapter port
+    C->>A: UDP from the local adapter port
     C->>P: POST /v1/receive again
     P->>S: Hold the next request
     S-->>P: 204 if the wait expires
@@ -37,11 +37,11 @@ The client has separate HTTP/1.1 connection pools for sends and receives, each w
 - **Download** starts at client startup. The origin waits for the first queued datagram and returns a finite response immediately, or finishes empty after `--poll-seconds` (1–60, default 20). The client polls again after either outcome.
 - **Reconnect** runs separately in each direction. Connection establishment has a five-second timeout. Each upload allows ten seconds in total, and each poll allows its requested wait plus ten seconds. Failures back off from 250 ms to five seconds. A successful transfer resets the delay.
 
-Finite requests allow a proxy to buffer a complete HTTP message. The design needs no streaming request bodies, connection upgrades or inbound connections to the Mac. Each active direction still pays roughly one HTTP round trip per batch, and TCP retransmissions can delay later packets on that connection.
+Finite requests allow a proxy to buffer a complete HTTP message. The design needs no streaming request bodies, connection upgrades or inbound connections to the client host. Each active direction still pays roughly one HTTP round trip per batch, and TCP retransmissions can delay later packets on that connection.
 
 ## Routing the HTTPS connection
 
-Start with split tunneling. Give the Mac peer only the remote subnets it needs in `AllowedIPs`. The client connects directly and ignores proxy environment variables. A network that requires an explicit forward proxy or rejects the destination or long polls may still prevent a connection.
+Start with split tunneling. On the client, include only the required remote subnets in `AllowedIPs`. The client connects directly and ignores proxy environment variables. A network that requires an explicit forward proxy or rejects the destination or long polls may still prevent a connection.
 
 For a full tunnel, the public relay must remain reachable through the physical network. Otherwise WireGuard sends the adapter's own HTTPS traffic back into the adapter. The peer endpoint visible to WireGuard is loopback, so any automatic route exemption for that endpoint alone is insufficient.
 
@@ -51,22 +51,47 @@ For a full tunnel, the public relay must remain reachable through the physical n
 
 ## UDP endpoints and MTU
 
-The Mac adapter normally learns the return address from the latest nonempty, size-valid datagram sent from loopback. Traffic from another local process can change it. Before the first such datagram, replies are discarded. A Mac-initiated handshake or [WireGuard persistent keepalive](https://www.wireguard.com/quickstart/#nat-and-firewall-traversal-persistence) establishes the return path.
+The client adapter normally learns the return address from the latest nonempty, size-valid datagram sent from loopback. Traffic from another local process can change it. Before the first such datagram, replies are discarded. A handshake initiated by the client or a [WireGuard persistent keepalive](https://www.wireguard.com/quickstart/#nat-and-firewall-traversal-persistence) establishes the return path.
 
-For fixed endpoints or server-initiated traffic after a cold start, use distinct ports on each host. One example is
+For fixed endpoints or server-initiated traffic after a cold start, use distinct ports on each host. The following example pins both UDP endpoints.
 
 | Host | WireGuard configuration | Adapter arguments |
 | --- | --- | --- |
-| Mac | Interface `ListenPort = 51822`, peer `Endpoint = 127.0.0.1:51821` | `--udp-listen 127.0.0.1:51821 --udp-peer 127.0.0.1:51822` |
-| Linux | Interface `ListenPort = 51820`, peer `Endpoint = 127.0.0.1:51823` | `--udp-target 127.0.0.1:51820 --udp-bind 127.0.0.1:51823` |
+| Client | Interface `ListenPort = 51822`, peer `Endpoint = 127.0.0.1:51821` | `--udp-listen 127.0.0.1:51821 --udp-peer 127.0.0.1:51822` |
+| Server | Interface `ListenPort = 51820`, peer `Endpoint = 127.0.0.1:51823` | `--udp-target 127.0.0.1:51820 --udp-bind 127.0.0.1:51823` |
 
-Both fixed UDP sockets accept datagrams only from the specified peer. A non-loopback Mac listener requires `--udp-peer`. Without `--udp-bind`, Linux allocates a source port at startup. Use numeric socket addresses, including brackets around IPv6 addresses such as `[::1]:51820`.
+Both fixed UDP sockets accept datagrams only from the specified peer. A non-loopback client listener requires `--udp-peer`. Without `--udp-bind`, the server's operating system allocates a source port at startup. Use numeric socket addresses, including brackets around IPv6 addresses such as `[::1]:51820`.
 
 Use the same `--max-datagram` (or `--mtu`) on both adapters. It caps UDP payload bytes, excluding UDP and IP headers. The default 2048 accommodates a 1420-byte tunnel interface MTU. For a conservative custom limit allow 32 bytes of WireGuard transport overhead plus up to 15 bytes of padding above the inner MTU. For example, 1500 is ample for 1420. The [WireGuard protocol](https://www.wireguard.com/protocol/#subsequent-messages-exchange-of-data-packets) defines the encapsulation. The adapter never adjusts interface MTUs or fragments packets. Its configurable range is 1–65507, subject to OS UDP limits.
 
+## Adapter token
+
+The server authenticates the client adapter using a shared secret. The client verifies the HTTPS endpoint separately through its TLS certificate. On every upload and long poll, the client sends the secret in the same HTTP header.
+
+```http
+Authorization: Bearer <token>
+```
+
+The server checks the header before processing either request. If the token is missing or incorrect, the server returns `401 Unauthorized`. A valid token grants access to both operations.
+
+| Endpoint | What the token allows |
+| --- | --- |
+| `POST /v1/send` | Send UDP datagrams to the server's configured `--udp-target`. |
+| `POST /v1/receive` | Collect queued replies from that target. A new poll replaces any pending poll. |
+
+**Why use a token when WireGuard already authenticates peers?** WireGuard checks packets only after the adapter forwards them. Without a check at the HTTP layer, anyone who found the public URL could flood the UDP target or take replies meant for the client. A leaked token gives its holder those same capabilities. The token alone cannot authenticate a WireGuard peer or decrypt tunnel traffic. [WireGuard uses its own keys](https://www.wireguard.com/#conceptual-overview) for those tasks.
+
+### Token storage and rotation
+
+Generate a separate secret for each pair, for example with `openssl rand -hex 32`. Store only the value, without the `Bearer` prefix. The adapter accepts 32–256 ASCII characters drawn from letters, digits and `-._~+/=`.
+
+Both adapters require a token at startup. Each reads it from `--token-file` or, if that option is omitted, from `WG_HTTP_TOKEN`. Restrict access to the token file and keep it out of version control.
+
+The token has no automatic expiry or rotation. To replace it, update the secret on both hosts and restart both adapters. Restarting the server with the new token revokes the old one.
+
 ## HTTP protocol v1
 
-The client appends each path to `--server`. For a base URL ending in `/wg`, route `/wg/v1/...` to `/v1/...` at the origin. Both endpoints require `Authorization: Bearer <token>`. Use a random value of 32–256 characters, such as 32 random bytes encoded in hex. The file set by `--token-file` takes precedence over `WG_HTTP_TOKEN`. Restart both processes to rotate it.
+The client appends each path to `--server`. For a base URL ending in `/wg`, route `/wg/v1/...` to `/v1/...` at the origin. Both endpoints require the [adapter token](#adapter-token).
 
 | Method and path | Request | Success |
 | --- | --- | --- |
@@ -85,7 +110,7 @@ Each UDP reader keeps a FIFO of at most 128 datagrams. Overflow drops the oldest
 
 ## Proxy and trust boundary
 
-Use HTTPS on the public side and keep the origin listener private. Protect every network hop between the TLS terminator and the adapter. The proxy sees the bearer token, WireGuard packets and traffic metadata. Anyone with the token can send packets to the configured UDP target or consume its replies. Avoid logging authorization headers. WireGuard peer authentication remains necessary.
+Use HTTPS on the public side and keep the origin listener private. A proxy that terminates TLS can read the bearer token and see packet sizes and timing. This includes [Cloudflare when it terminates TLS at the edge](https://developers.cloudflare.com/ssl/concepts/). The WireGuard payload stays encrypted between peers. Protect every hop from the proxy to the server adapter and keep the `Authorization` header out of logs.
 
 The client verifies the HTTPS certificate using platform trust or only the PEM roots in `--ca-cert`. It never follows redirects. Preserve both POST paths, binary content, authorization and poll headers. Route both paths to the same process, disable caching and automatic POST replay, and keep the poll duration below the shortest proxy timeout. See [Cloudflare's connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/) for the separate timeout layers. Actual Cloudflare configuration and validation are outside this repository.
 

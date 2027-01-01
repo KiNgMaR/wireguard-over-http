@@ -36,7 +36,7 @@ The client connects to `relay.test` using `--resolve 127.0.0.1` and verifies the
 
 The test performs a WireGuard handshake and sends random 1,392-byte UDP payloads in both directions. With IPv4 and UDP headers each packet fills the 1,420-byte tunnel MTU. Both adapters enforce a 1,500-byte outer payload cap.
 
-The proxy lets an idle poll expire and interrupts the following poll. A warning about a closed connection is expected. The test waits for polling to recover, sends traffic from the Linux peer first and checks that its learned UDP endpoint stayed the same. Finally, it compares a 128 KiB HTTP request and its echo over a TCP connection **inside** WireGuard. Both ends of that inner connection run on the in-memory IP stacks.
+The proxy lets an idle poll expire and interrupts the following poll. A warning about a closed connection is expected. The test waits for polling to recover, sends traffic from the server-side peer first and checks that its learned UDP endpoint stayed the same. Finally, it compares a 128 KiB HTTP request and its echo over a TCP connection **inside** WireGuard. Both ends of that inner connection run on the in-memory IP stacks.
 
 For a longer test, set `WG_HTTP_SOAK` to a Go duration. A three-minute run gives active peers time to rekey.
 
@@ -50,14 +50,14 @@ The log reports completed pairs of full-size UDP datagrams and whether the last 
 WG_HTTP_RTT=200ms cargo test --release --locked --test interop -- --ignored --nocapture
 ```
 
-Real proxy behavior and macOS VPN routing policy still need a two-host test.
+Real proxy behavior and the client's VPN routing policy still need a two-host test.
 
 ## Two-host check
 
 Start with the [README setup](../README.md#connect-a-pair) and existing working WireGuard peers. Keep the public WireGuard endpoint and routing configuration handy for rollback.
 
-1. With the Mac tunnel inactive, confirm the HTTPS hostname routes over the expected uplink. Start the server and client with `--verbose`. Check their logged UDP addresses and watch for TLS or HTTP errors.
-2. Activate WireGuard with the loopback endpoint. Send a ping to the Linux tunnel IP. Check for a recent handshake on the Mac and with `wg show` on Linux. The Linux endpoint for this peer should match the server adapter's UDP source.
-3. When firewall rules permit, initiate a ping back to the Mac tunnel IP. Let the pair sit through several polls and repeat. Check traffic in both directions with payloads close to the configured MTU.
-4. Restart the client adapter, then send traffic from the Mac to refresh its learned endpoint. Check that the Linux adapter's source port stayed fixed. Repeat after changing uplinks if the Mac will roam.
+1. With the client's tunnel inactive, confirm the HTTPS hostname routes over the expected uplink. Start the server and client with `--verbose`. Check their logged UDP addresses and watch for TLS or HTTP errors.
+2. Activate WireGuard on the client with the loopback endpoint. Ping the server's tunnel IP. Check for a recent handshake on each peer, for example in the WireGuard app on macOS or with `wg show` on Linux. The endpoint WireGuard reports on the server should match the server adapter's UDP source.
+3. When firewall rules permit, ping the client's tunnel IP from the server. Let the pair sit through several polls and repeat. Check traffic in both directions with payloads close to the configured MTU.
+4. Restart the client adapter, then send traffic from the client to refresh its learned endpoint. Check that the server adapter's source port stayed fixed. Repeat after changing uplinks if the client will roam.
 5. For full-tunnel use, verify external HTTPS routing again after enabling WireGuard. Reconnect the adapter while the tunnel is active to detect a dependency on tunneled DNS or a recursive route early.

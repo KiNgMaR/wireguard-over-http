@@ -1,22 +1,27 @@
 # WireGuard over HTTPS
 
-`wg-http` carries UDP datagrams between two unmodified WireGuard peers. One Rust binary runs in two modes. On the Mac, `client` listens for UDP and makes outbound HTTPS requests. On Linux, `server` accepts HTTP from a trusted TLS terminator and talks UDP to one configured WireGuard endpoint.
+`wg-http` carries UDP datagrams between two unmodified WireGuard peers over HTTPS. One Rust binary runs in two modes.
+
+- **Client** listens for UDP from the local WireGuard peer and opens both outbound HTTPS connections.
+- **Server** accepts HTTP from a trusted TLS proxy and exchanges UDP with one configured WireGuard endpoint.
+
+For example, a laptop running macOS can act as the client and a Linux machine as the server. The subcommand selects the role on each host.
 
 ```mermaid
-flowchart LR
-    subgraph Mac["macOS"]
-        M["WireGuard"] <-->|"UDP · 127.0.0.1:51821"| C["wg-http client"]
+flowchart TD
+    subgraph Client["Client host"]
+        A["WireGuard"] <-->|"UDP · 127.0.0.1:51821"| C["wg-http client"]
     end
     C -->|"HTTPS POST · send"| P["Cloudflare / TLS proxy"]
     C -->|"HTTPS long poll · receive"| P
     P -->|"Packets in responses"| C
-    subgraph Linux
+    subgraph Server["Server host"]
         S["wg-http server"] <-->|"UDP · 127.0.0.1:51820"| W["WireGuard"]
     end
     P <-->|"Private HTTP origin · :8080"| S
 ```
 
-The client opens both HTTP/1.1 connections over TCP. An upload can proceed while a receive request is waiting. The default receive timeout is 20 seconds. A queued packet ends the wait immediately. Each side forwards complete datagrams and leaves WireGuard keys, handshakes and encryption to WireGuard.
+One HTTP/1.1 connection carries uploads while the other waits for replies. Each receive request ends as soon as a packet is available or after 20 seconds by default. Both adapters forward complete datagrams. WireGuard handles peer authentication and encryption.
 
 ## Build and test
 
@@ -37,22 +42,24 @@ See [Testing](docs/testing.md) for a longer run that exercises rekeying.
 
 ## Connect a pair
 
-1. **Generate one adapter token** and securely place a copy on each host. Keep it separate from WireGuard keys. The commands below assume `wg-http.token` in the working directory. Alternatively, set `WG_HTTP_TOKEN` on both hosts.
+1. **Generate one adapter token** and securely copy it to the other host. The server checks this [shared bearer token](docs/architecture.md#adapter-token) on every upload and receive request. Anyone with the token can send datagrams or collect replies. The token alone cannot decrypt WireGuard traffic.
 
    ```sh
    (umask 077 && openssl rand -hex 32 > wg-http.token)
    ```
 
-2. **Start the Linux origin** next to WireGuard. In this example WireGuard already listens on UDP 51820.
+   The examples read `wg-http.token` from the working directory on each host. To use `WG_HTTP_TOKEN` instead, set it on both hosts and omit `--token-file`.
+
+2. **Start the server adapter.** In this example WireGuard already listens on UDP port 51820 on the same host.
 
    ```sh
    target/release/wg-http server --token-file wg-http.token \
      --http-listen 127.0.0.1:8080 --udp-target 127.0.0.1:51820
    ```
 
-   Use a trusted HTTPS proxy or tunnel that forwards both POST paths to this private HTTP origin. Keep the bearer token protected on the entire route. Cloudflare provisioning is outside this project.
+   Use a trusted HTTPS proxy or tunnel that forwards both POST paths and the `Authorization` header to this private HTTP origin. A proxy that terminates TLS, such as Cloudflare, can read the token. Cloudflare provisioning is outside this project.
 
-3. **Start the Mac client** using the public HTTPS hostname for that origin.
+3. **Start the client adapter** using the public HTTPS hostname for that origin.
 
    ```sh
    target/release/wg-http client --token-file wg-http.token \
@@ -61,7 +68,7 @@ See [Testing](docs/testing.md) for a longer run that exercises rekeying.
 
    HTTPS defaults to TCP 443. If external DNS is unavailable, supply `--resolve IP` with a current IP for the hostname. For full-tunnel routing, read [Routing the HTTPS connection](docs/architecture.md#routing-the-https-connection) before activating WireGuard.
 
-4. **Point the Mac's existing WireGuard peer at the local adapter.** Keep the Linux public key and the intended `AllowedIPs`. A periodic keepalive helps the adapter learn the Mac's UDP port after a restart.
+4. **On the client, point WireGuard at the local adapter.** Update the existing `[Peer]` entry for the server. Keep its `PublicKey` and `AllowedIPs`. A periodic keepalive helps the client adapter learn WireGuard's UDP port after a restart.
 
    ```ini
    [Peer]
@@ -69,7 +76,7 @@ See [Testing](docs/testing.md) for a longer run that exercises rekeying.
    PersistentKeepalive = 25
    ```
 
-   Keep the Linux peer's usual keys and allowed addresses. It learns the origin adapter's UDP source from authenticated WireGuard traffic. Send traffic to an address inside the tunnel and check the latest handshake on each peer.
+   On the server, keep the existing WireGuard keys and allowed addresses. WireGuard learns the server adapter's UDP source address from authenticated traffic. Send traffic to an address inside the tunnel and check the latest handshake on each peer.
 
 ## Operating limits
 
